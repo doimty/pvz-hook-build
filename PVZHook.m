@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -1225,6 +1226,51 @@ static void fix_save_times(void) {
     });
 }
 
+// ═══════════ 触摸隔离 ═══════════
+// 游戏的 EAGLView 处理触摸时会读 event.allTouches, 落在悬浮球/面板上的手指也会被当成游戏触摸,
+// 拖球时画面跟着动。这里替换 EAGLView/CCEAGLView 的四个 touches 方法: 只要本次事件里有手指在我们的窗口上, 就不交给游戏。
+static BOOL event_touches_our_ui(UIEvent *event) {
+    for (UITouch *t in event.allTouches) {
+        UIWindow *w = t.window;
+        if (w && (w == gBallWin || w == gPanel)) return YES;
+    }
+    return NO;
+}
+
+static void guard_touch_selector(Class cls, SEL sel) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    // 只改类自己实现的方法, 避免误改 UIView/UIResponder
+    Method sup = class_getInstanceMethod(class_getSuperclass(cls), sel);
+    if (sup && method_getImplementation(sup) == method_getImplementation(m)) return;
+    typedef void (*TouchIMP)(id, SEL, NSSet *, UIEvent *);
+    __block TouchIMP orig = (TouchIMP)method_getImplementation(m);
+    IMP repl = imp_implementationWithBlock(^(id self_, NSSet *touches, UIEvent *event) {
+        if (event_touches_our_ui(event)) {
+            // 结束/取消仍放行一次没有我们手指的触摸, 其余直接丢弃
+            NSMutableSet *mine = [NSMutableSet set];
+            for (UITouch *t in touches) if (t.window != gBallWin && t.window != gPanel) [mine addObject:t];
+            if (mine.count == 0) return;
+            orig(self_, sel, mine, event);
+            return;
+        }
+        orig(self_, sel, touches, event);
+    });
+    method_setImplementation(m, repl);
+}
+
+static void install_touch_guard(void) {
+    const char *names[] = {"EAGLView", "CCEAGLView"};
+    SEL sels[] = {@selector(touchesBegan:withEvent:), @selector(touchesMoved:withEvent:),
+                  @selector(touchesEnded:withEvent:), @selector(touchesCancelled:withEvent:)};
+    for (int i = 0; i < 2; i++) {
+        Class c = objc_getClass(names[i]);
+        if (!c) continue;
+        for (int k = 0; k < 4; k++) guard_touch_selector(c, sels[k]);
+        plog(@"触摸隔离已装到 %s", names[i]);
+    }
+}
+
 __attribute__((constructor))
 static void pvz_init(void) {
     plog(@"PVZHook loaded pid=%d", getpid());
@@ -1240,5 +1286,6 @@ static void pvz_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         install_ui();
+        install_touch_guard();
     });
 }
