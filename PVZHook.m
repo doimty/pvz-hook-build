@@ -7,7 +7,11 @@
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
-#include <libkern/OSCacheControl.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define LOGP "/tmp/PVZHook.log"
 
@@ -22,12 +26,40 @@ static void plog(NSString *fmt, ...) {
 static const uint32_t TABLE_OFF = 0x3ace5c0;
 static const uint32_t STRIDE    = 0x30;
 static const int      COUNT     = 53;
+enum { ORIGINAL_TABLE_BYTES = 53 * 0x30 };
 
-static int gSun = 0, gHP = 0x00FFFFFF, gAtk = 1, gCd = 1;
+static int gSun = 0;
+static int gHP = 0x00FFFFFF;
+static int gAtk = 1;
+static int gCd = 1;
 static BOOL gEnabled = YES;
 
-static inline void flush_icache(void *p, size_t n) {
-    sys_icache_invalidate((void *)p, n);
+static uint8_t gOriginalTable[ORIGINAL_TABLE_BYTES];
+static BOOL gHasOriginalTable = NO;
+
+static uint32_t read_u32(const void *base, size_t offset) {
+    uint32_t value = 0;
+    memcpy(&value, (const uint8_t *)base + offset, sizeof(value));
+    return value;
+}
+
+static void write_u32(void *base, size_t offset, uint32_t value) {
+    memcpy((uint8_t *)base + offset, &value, sizeof(value));
+}
+
+static uint32_t value_from_backup(int rowIndex, size_t offset) {
+    return read_u32(gOriginalTable + (size_t)rowIndex * STRIDE, offset);
+}
+
+static uint32_t requested_value(int requested, uint32_t original) {
+    return requested == -1 ? original : (uint32_t)requested;
+}
+
+static int first_original_value(size_t offset) {
+    if (!gHasOriginalTable) return 1;
+    uint32_t value = value_from_backup(0, offset);
+    if (value < 1 || value > 1000000) return 1;
+    return (int)value;
 }
 
 // 在 pvz 镜像里定位 __data 段里那张植物表
@@ -36,47 +68,99 @@ static void *find_table(void) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
         if (!strstr(name, "/pvz.app/pvz")) continue;
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        return (void *)(slide + TABLE_OFF);
+        const struct mach_header *header = _dyld_get_image_header(i);
+        if (!header) continue;
+        return (void *)((uintptr_t)header + TABLE_OFF);
+    }
+
+    if (_dyld_image_count() > 0) {
+        const struct mach_header *header = _dyld_get_image_header(0);
+        if (header) {
+            plog(@"未匹配到 /pvz.app/pvz，使用主程序镜像 index 0");
+            return (void *)((uintptr_t)header + TABLE_OFF);
+        }
     }
     return NULL;
 }
 
 static int apply_table(void) {
-    if (!gEnabled) return 0;
     uint8_t *t = (uint8_t *)find_table();
     if (!t) { plog(@"未找到植物表"); return 0; }
 
+    if (!gHasOriginalTable) {
+        memcpy(gOriginalTable, t, sizeof(gOriginalTable));
+        gHasOriginalTable = YES;
+        plog(@"已备份植物表原始数据 %d 行，每行 0x%02x 字节", COUNT, STRIDE);
+    }
+
+    uint32_t beforeSeed = read_u32(t, 0x00);
+    uint32_t beforeSun = read_u32(t, 0x18);
+    uint32_t beforeHP = read_u32(t, 0x1C);
+    plog(@"写前第一行 seed=%u 阳光=%u 生命=%u", beforeSeed, beforeSun, beforeHP);
+
     long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
     uintptr_t begin = (uintptr_t)t;
     uintptr_t end = begin + (uintptr_t)COUNT * STRIDE;
     uintptr_t pg = begin & ~(uintptr_t)(ps - 1);
-    size_t len = (end - pg + ps - 1) & ~(size_t)(ps - 1);
+    size_t len = (end - pg + (size_t)ps - 1) & ~((size_t)ps - 1);
     if (mprotect((void *)pg, len, PROT_READ | PROT_WRITE) != 0) {
-        plog(@"mprotect 失败");
-        return 0;
+        int protectError = errno;
+        plog(@"mprotect RW 失败 (%d: %s)，继续直接写", protectError,
+             strerror(protectError));
     }
 
+    int requestedSun = gEnabled ? gSun : -1;
+    int requestedHP = gEnabled ? gHP : -1;
+    int requestedAtk = gEnabled ? gAtk : -1;
+    int requestedCd = gEnabled ? gCd : -1;
     int n = 0;
     for (int i = 0; i < COUNT; i++) {
         uint8_t *row = t + (uint32_t)i * STRIDE;
-        uint32_t seed = *(uint32_t *)row;
+        uint32_t seed = read_u32(row, 0x00);
         if (seed >= (uint32_t)COUNT) continue;   // 空槽
-        *(uint32_t *)(row + 0x18) = (uint32_t)gSun;  // 阳光
-        *(uint32_t *)(row + 0x1C) = (uint32_t)gHP;   // 生命
-        *(uint32_t *)(row + 0x24) = (uint32_t)gAtk;  // 攻击间隔
-        *(uint32_t *)(row + 0x10) = (uint32_t)gCd;   // 冷却档
+        write_u32(row, 0x18, requested_value(requestedSun, value_from_backup(i, 0x18)));
+        write_u32(row, 0x1C, requested_value(requestedHP, value_from_backup(i, 0x1C)));
+        write_u32(row, 0x24, requested_value(requestedAtk, value_from_backup(i, 0x24)));
+        write_u32(row, 0x10, requested_value(requestedCd, value_from_backup(i, 0x10)));
         n++;
     }
-    flush_icache(t, (size_t)COUNT * STRIDE);
-    mprotect((void *)pg, len, PROT_READ);
-    plog(@"已应用 %d 项 阳光%d 生命%d 攻速%d 冷却%d", n, gSun, gHP, gAtk, gCd);
+
+    uint32_t afterSeed = read_u32(t, 0x00);
+    uint32_t afterSun = read_u32(t, 0x18);
+    uint32_t afterHP = read_u32(t, 0x1C);
+    uint32_t afterAtk = read_u32(t, 0x24);
+    uint32_t afterCd = read_u32(t, 0x10);
+    if (beforeSeed < (uint32_t)COUNT) {
+        BOOL verified = afterSun == requested_value(requestedSun, value_from_backup(0, 0x18)) &&
+                        afterHP == requested_value(requestedHP, value_from_backup(0, 0x1C)) &&
+                        afterAtk == requested_value(requestedAtk, value_from_backup(0, 0x24)) &&
+                        afterCd == requested_value(requestedCd, value_from_backup(0, 0x10));
+        plog(@"写后第一行 seed=%u 阳光=%u 生命=%u 攻速=%u 冷却=%u 验证=%@",
+             afterSeed, afterSun, afterHP, afterAtk, afterCd,
+             verified ? @"成功" : @"失败");
+    } else {
+        plog(@"写后第一行 seed=%u 阳光=%u 生命=%u 攻速=%u 冷却=%u 验证=跳过空槽",
+             afterSeed, afterSun, afterHP, afterAtk, afterCd);
+    }
+
+    plog(@"已应用 %d 项 阳光%d 生命%d 攻速%d 冷却%d 总开关%@", n,
+         requestedSun, requestedHP, requestedAtk, requestedCd,
+         gEnabled ? @"开" : @"关");
     return n;
 }
 
 // ═══════════ 窗口基类：命中测试透传 ═══════════
 // 面板/悬浮球窗口默认全屏覆盖时会把所有触摸吃掉 -> 游戏中点击失效
 // 这里只让子视图自己接收触摸，窗口本身永不拦截
+
+// 用屏幕坐标计算拖动位移（窗口本身在移动，不能用窗口内坐标）
+static CGPoint screen_point(UIGestureRecognizer *g, UIWindow *w) {
+    CGPoint p = [g locationInView:w];
+    return [w convertPoint:p toCoordinateSpace:w.screen.coordinateSpace];
+}
+static CGPoint gPanLast;
+
 @interface PassthroughWindow : UIWindow
 @end
 
@@ -89,178 +173,459 @@ static int apply_table(void) {
 @end
 
 // ═══════════ 面板视觉：玻璃卡片 ═══════════
-@interface PVZPanelVC : UIViewController
-@property (nonatomic, strong) NSMutableArray<UISlider *> *sliders;
-@property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
-@end
+@class PVZPanelVC;
 
-// 全局在安装时赋值, 先声明以便 UI 类内部引用
 static UIWindow *gPanel = nil;
 static UIWindow *gBallWin = nil;
-static PVZPanelVC *gVC = nil;@implementation PVZPanelVC
+static PVZPanelVC *gVC = nil;
+
+static CGRect screen_bounds_for_window(UIWindow *window) {
+    UIWindowScene *scene = window.windowScene;
+    if (scene) return scene.coordinateSpace.bounds;
+    return UIScreen.mainScreen.bounds;
+}
+
+static UIEdgeInsets screen_safe_insets_for_window(UIWindow *window) {
+    UIWindowScene *scene = window.windowScene;
+    if (!scene) return UIEdgeInsetsZero;
+
+    UIWindow *fallback = nil;
+    for (UIWindow *candidate in scene.windows) {
+        if (candidate == gBallWin || candidate == gPanel || candidate.hidden) continue;
+        if (candidate.isKeyWindow) return candidate.safeAreaInsets;
+        if (!fallback) fallback = candidate;
+    }
+    return fallback ? fallback.safeAreaInsets : UIEdgeInsetsZero;
+}
+
+static CGRect screen_safe_rect_for_window(UIWindow *window) {
+    CGRect bounds = screen_bounds_for_window(window);
+    CGRect safe = UIEdgeInsetsInsetRect(bounds, screen_safe_insets_for_window(window));
+    if (CGRectGetWidth(safe) <= 0 || CGRectGetHeight(safe) <= 0) return bounds;
+    return safe;
+}
+
+static CGPoint constrained_center_for_window(UIWindow *window, CGPoint center,
+                                             CGRect bounds, BOOL snapToEdge) {
+    CGFloat halfWidth = CGRectGetWidth(window.bounds) * 0.5;
+    CGFloat halfHeight = CGRectGetHeight(window.bounds) * 0.5;
+    CGFloat minX = CGRectGetMinX(bounds) + halfWidth;
+    CGFloat maxX = CGRectGetMaxX(bounds) - halfWidth;
+    CGFloat minY = CGRectGetMinY(bounds) + halfHeight;
+    CGFloat maxY = CGRectGetMaxY(bounds) - halfHeight;
+
+    if (minX > maxX) {
+        center.x = CGRectGetMidX(bounds);
+    } else {
+        center.x = MIN(MAX(center.x, minX), maxX);
+        if (snapToEdge) {
+            center.x = center.x <= CGRectGetMidX(bounds) ? minX : maxX;
+        }
+    }
+
+    if (minY > maxY) {
+        center.y = CGRectGetMidY(bounds);
+    } else {
+        center.y = MIN(MAX(center.y, minY), maxY);
+    }
+    return center;
+}
+
+static UIColor *pvzGreen(void) {
+    return [UIColor colorWithRed:0.36 green:0.75 blue:0.25 alpha:1.0];
+}
+
+static void style_segmented_control(UISegmentedControl *control, UIColor *accent) {
+    control.selectedSegmentTintColor = accent;
+    control.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    [control setTitleTextAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.72]
+    } forState:UIControlStateNormal];
+    [control setTitleTextAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [UIColor whiteColor]
+    } forState:UIControlStateSelected];
+}
+
+@interface PVZPanelVC : UIViewController
+@property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
+@property (nonatomic, strong) UISegmentedControl *sunControl;
+@property (nonatomic, strong) UISegmentedControl *hpControl;
+@property (nonatomic, strong) UIStepper *atkControl;
+@property (nonatomic, strong) UIStepper *cdControl;
+@property (nonatomic, strong) UISwitch *masterSwitch;
+@property (nonatomic, strong) UIButton *atkOriginalButton;
+@property (nonatomic, strong) UIButton *cdOriginalButton;
+@end
+
+static NSString *sun_display_value(int value) {
+    return value == -1 ? @"原版" : [NSString stringWithFormat:@"%d", value];
+}
+
+static NSString *hp_display_value(int value) {
+    if (value == -1) return @"原版";
+    if (value == 0x00FFFFFF) return @"无敌";
+    return [NSString stringWithFormat:@"%d", value];
+}
+
+static NSString *integer_display_value(int value) {
+    return value == -1 ? @"原版" : [NSString stringWithFormat:@"%d", value];
+}
+
+static NSInteger sun_segment_index(int value) {
+    if (value == -1) return 0;
+    if (value == 0) return 1;
+    if (value == 25) return 2;
+    if (value == 50) return 3;
+    return UISegmentedControlNoSegment;
+}
+
+static NSInteger hp_segment_index(int value) {
+    if (value == -1) return 0;
+    if (value == 1000) return 1;
+    if (value == 10000) return 2;
+    if (value == 100000) return 3;
+    if (value == 0x00FFFFFF) return 4;
+    return UISegmentedControlNoSegment;
+}
+
+@implementation PVZPanelVC
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
 
-    const CGFloat W = 340, PAD = 16, ROW = 74;
+    const CGFloat W = 360;
+    const CGFloat H = 620;
+    const CGFloat PAD = 16;
+    UIColor *accent = pvzGreen();
 
-    // 玻璃卡片
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 0)];
-    card.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.13 alpha:0.94];
-    card.layer.cornerRadius = 22;
+    self.view.frame = CGRectMake(0, 0, W, H);
+    self.preferredContentSize = CGSizeMake(W, H);
+
+    UIView *shadow = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
+    shadow.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.01];
+    shadow.layer.cornerRadius = 20;
+    shadow.layer.cornerCurve = kCACornerCurveContinuous;
+    shadow.layer.shadowColor = [UIColor blackColor].CGColor;
+    shadow.layer.shadowOpacity = 0.42;
+    shadow.layer.shadowRadius = 24;
+    shadow.layer.shadowOffset = CGSizeMake(0, 10);
+    [self.view addSubview:shadow];
+
+    UIVisualEffectView *card = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    card.frame = CGRectMake(0, 0, W, H);
+    card.layer.cornerRadius = 20;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
-    card.layer.shadowColor = [UIColor blackColor].CGColor;
-    card.layer.shadowOpacity = 0.45;
-    card.layer.shadowRadius = 24;
-    card.layer.shadowOffset = CGSizeMake(0, 8);
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    card.clipsToBounds = YES;
+    card.contentView.backgroundColor = [UIColor colorWithRed:0.02 green:0.05 blue:0.03 alpha:0.36];
     [self.view addSubview:card];
 
-    // 标题栏
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 18, 200, 24)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 78)];
+    header.backgroundColor = [UIColor colorWithRed:0.36 green:0.75 blue:0.25 alpha:0.10];
+    [card.contentView addSubview:header];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 13, 230, 24)];
     title.text = @"植物属性";
-    title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     title.textColor = [UIColor whiteColor];
-    [card addSubview:title];
+    [header addSubview:title];
 
-    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 42, 220, 16)];
-    sub.text = @"实时修改 · 拖动即生效";
-    sub.font = [UIFont systemFontOfSize:11];
-    sub.textColor = [UIColor colorWithWhite:1.0 alpha:0.34];
-    [card addSubview:sub];
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 40, 250, 18)];
+    sub.text = @"实时修改 · 改动后立即生效";
+    sub.font = [UIFont systemFontOfSize:12];
+    sub.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    [header addSubview:sub];
 
-    // 关闭按钮
+    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onPanelPan:)];
+    panelPan.cancelsTouchesInView = NO;
+    [header addGestureRecognizer:panelPan];
+
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(W - PAD - 28, 18, 28, 28);
-    [close setImage:[UIImage systemImageNamed:@"xmark"]
-           forState:UIControlStateNormal];
-    close.tintColor = [UIColor colorWithWhite:1.0 alpha:0.45];
-    close.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
-    close.layer.cornerRadius = 14;
+    close.frame = CGRectMake(W - PAD - 44, 10, 44, 44);
+    UIView *closeBackground = [[UIView alloc] initWithFrame:CGRectMake(7, 7, 30, 30)];
+    closeBackground.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    closeBackground.layer.cornerRadius = 15;
+    closeBackground.userInteractionEnabled = NO;
+    [close addSubview:closeBackground];
+    UIImageSymbolConfiguration *closeConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
+    [close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:closeConfig]
+            forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:1.0 alpha:0.78];
     [close addTarget:self action:@selector(closeTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:close];
+    [card.contentView addSubview:close];
 
-    // 分隔线
-    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(PAD, 68, W - PAD * 2, 1)];
-    line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
-    [card addSubview:line];
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(PAD, 77, W - PAD * 2, 1)];
+    line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    [card.contentView addSubview:line];
 
+    UILabel *masterTitle = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 87, 220, 20)];
+    masterTitle.text = @"启用修改";
+    masterTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    masterTitle.textColor = [UIColor whiteColor];
+    [card.contentView addSubview:masterTitle];
+
+    UILabel *masterHint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 108, 250, 17)];
+    masterHint.text = @"关闭后全部恢复备份里的原值";
+    masterHint.font = [UIFont systemFontOfSize:12];
+    masterHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
+    [card.contentView addSubview:masterHint];
+
+    self.masterSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(W - PAD - 51, 88, 51, 31)];
+    self.masterSwitch.on = gEnabled;
+    self.masterSwitch.onTintColor = accent;
+    [self.masterSwitch addTarget:self action:@selector(masterChanged:)
+                forControlEvents:UIControlEventValueChanged];
+    [card.contentView addSubview:self.masterSwitch];
+
+    self.valueLabels = [NSMutableArray arrayWithCapacity:4];
     NSArray *names = @[@"阳光价格", @"植物生命", @"攻击间隔", @"冷却档位"];
-    NSArray *hints = @[@"0 = 免费种植", @"越大越耐打", @"越小出手越快", @"1 = 最快"];
-    const CGFloat maxv[4] = {600, 1000000, 300, 60};
-    const int initv[4] = {gSun, gHP, gAtk, gCd};
-
-    self.sliders = [NSMutableArray array];
-    self.valueLabels = [NSMutableArray array];
+    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"数值越小出手越快", @"数值越小恢复越快"];
+    const CGFloat rowStart = 132;
+    const CGFloat rowHeight = 88;
 
     for (int i = 0; i < 4; i++) {
-        CGFloat y = 82 + i * ROW;
+        CGFloat y = rowStart + i * rowHeight;
 
-        UILabel *nm = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y, 160, 20)];
-        nm.text = names[i];
-        nm.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-        nm.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
-        [card addSubview:nm];
+        UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y, 190, 20)];
+        name.text = names[i];
+        name.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        name.textColor = [UIColor colorWithWhite:1.0 alpha:0.94];
+        [card.contentView addSubview:name];
 
-        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y + 20, 200, 14)];
+        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y + 20, 230, 17)];
         hint.text = hints[i];
-        hint.font = [UIFont systemFontOfSize:10];
-        hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.28];
-        [card addSubview:hint];
+        hint.font = [UIFont systemFontOfSize:12];
+        hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
+        [card.contentView addSubview:hint];
 
-        // 数值徽标
-        UILabel *val = [[UILabel alloc] initWithFrame:CGRectMake(W - PAD - 76, y, 76, 20)];
-        val.text = [NSString stringWithFormat:@"%d", initv[i]];
-        val.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightSemibold];
-        val.textColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:1.0];
-        val.textAlignment = NSTextAlignmentRight;
-        [card addSubview:val];
-        [self.valueLabels addObject:val];
-
-        UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(PAD, y + 34, W - PAD * 2, 26)];
-        s.minimumValue = 0;
-        s.maximumValue = maxv[i];
-        s.value = initv[i];
-        s.tag = i;
-        s.minimumTrackTintColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:1.0];
-        s.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.16];
-        [s addTarget:self action:@selector(sliderChanged:)
-    forControlEvents:UIControlEventValueChanged];
-        [card addSubview:s];
-        [self.sliders addObject:s];
+        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(W - PAD - 132, y, 132, 20)];
+        value.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        value.textColor = accent;
+        value.textAlignment = NSTextAlignmentRight;
+        [card.contentView addSubview:value];
+        [self.valueLabels addObject:value];
     }
 
-    CGFloat by = 82 + 4 * ROW - 4;
+    self.sunControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"0", @"25", @"50"]];
+    self.sunControl.frame = CGRectMake(PAD, rowStart + 38, W - PAD * 2, 36);
+    style_segmented_control(self.sunControl, accent);
+    [self.sunControl addTarget:self action:@selector(segmentChanged:)
+              forControlEvents:UIControlEventValueChanged];
+    [card.contentView addSubview:self.sunControl];
+
+    self.hpControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"1000", @"1万", @"10万", @"无敌"]];
+    self.hpControl.frame = CGRectMake(PAD, rowStart + rowHeight + 38, W - PAD * 2, 36);
+    style_segmented_control(self.hpControl, accent);
+    [self.hpControl addTarget:self action:@selector(segmentChanged:)
+             forControlEvents:UIControlEventValueChanged];
+    [card.contentView addSubview:self.hpControl];
+
+    self.atkControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 2 + 38, 96, 44)];
+    self.atkControl.minimumValue = 1;
+    self.atkControl.maximumValue = 1000000;
+    self.atkControl.stepValue = 1;
+    self.atkControl.tintColor = accent;
+    [self.atkControl addTarget:self action:@selector(stepperChanged:)
+              forControlEvents:UIControlEventValueChanged];
+    [card.contentView addSubview:self.atkControl];
+
+    self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 3 + 38, 96, 44)];
+    self.cdControl.minimumValue = 1;
+    self.cdControl.maximumValue = 1000000;
+    self.cdControl.stepValue = 1;
+    self.cdControl.tintColor = accent;
+    [self.cdControl addTarget:self action:@selector(stepperChanged:)
+             forControlEvents:UIControlEventValueChanged];
+    [card.contentView addSubview:self.cdControl];
+
+    self.atkOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 2 + 38, 76, 44)];
+    [self.atkOriginalButton addTarget:self action:@selector(atkOriginalTapped)
+                     forControlEvents:UIControlEventTouchUpInside];
+    [card.contentView addSubview:self.atkOriginalButton];
+
+    self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 3 + 38, 76, 44)];
+    [self.cdOriginalButton addTarget:self action:@selector(cdOriginalTapped)
+                    forControlEvents:UIControlEventTouchUpInside];
+    [card.contentView addSubview:self.cdOriginalButton];
 
     UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-    apply.frame = CGRectMake(PAD, by, W - PAD * 2, 44);
-    [apply setTitle:@"应用到所有植物" forState:UIControlStateNormal];
+    apply.frame = CGRectMake(PAD, 494, W - PAD * 2, 46);
+    [apply setTitle:@"立即应用到所有植物" forState:UIControlStateNormal];
     [apply setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     apply.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    apply.backgroundColor = [UIColor colorWithRed:0.35 green:0.60 blue:1.0 alpha:1.0];
+    apply.backgroundColor = accent;
     apply.layer.cornerRadius = 12;
     [apply addTarget:self action:@selector(applyTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:apply];
+    [card.contentView addSubview:apply];
 
     UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
-    reset.frame = CGRectMake(PAD, by + 50, W - PAD * 2, 34);
+    reset.frame = CGRectMake(PAD, 548, W - PAD * 2, 44);
     [reset setTitle:@"还原原版数值" forState:UIControlStateNormal];
-    [reset setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.42] forState:UIControlStateNormal];
-    reset.titleLabel.font = [UIFont systemFontOfSize:12];
+    [reset setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.78] forState:UIControlStateNormal];
+    reset.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    reset.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    reset.layer.cornerRadius = 12;
     [reset addTarget:self action:@selector(resetTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:reset];
+    [card.contentView addSubview:reset];
 
-    CGFloat total = by + 96;
-    card.frame = CGRectMake(0, 0, W, total);
-    self.view.frame = CGRectMake(0, 0, W, total);
-    self.preferredContentSize = CGSizeMake(W, total);
-}- (void)closeTapped {
+    [self refreshControls];
+}
+
+- (UIButton *)originalButtonWithFrame:(CGRect)frame {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.frame = frame;
+    [button setTitle:@"原版" forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    button.layer.cornerRadius = 10;
+    return button;
+}
+
+- (void)refreshOriginalButton:(UIButton *)button selected:(BOOL)selected {
+    UIColor *accent = pvzGreen();
+    button.backgroundColor = selected
+        ? [accent colorWithAlphaComponent:0.24]
+        : [UIColor colorWithWhite:1.0 alpha:0.10];
+    [button setTitleColor:selected ? accent : [UIColor colorWithWhite:1.0 alpha:0.78]
+                 forState:UIControlStateNormal];
+}
+
+- (void)refreshControls {
+    int sun = gEnabled ? gSun : -1;
+    int hp = gEnabled ? gHP : -1;
+    int atk = gEnabled ? gAtk : -1;
+    int cd = gEnabled ? gCd : -1;
+
+    self.sunControl.selectedSegmentIndex = sun_segment_index(sun);
+    self.hpControl.selectedSegmentIndex = hp_segment_index(hp);
+    self.atkControl.value = MIN(MAX((double)(atk == -1 ? MAX(first_original_value(0x24), 1) : atk), 1.0), self.atkControl.maximumValue);
+    self.cdControl.value = MIN(MAX((double)(cd == -1 ? MAX(first_original_value(0x10), 1) : cd), 1.0), self.cdControl.maximumValue);
+    [self refreshOriginalButton:self.atkOriginalButton selected:atk == -1];
+    [self refreshOriginalButton:self.cdOriginalButton selected:cd == -1];
+
+    self.valueLabels[0].text = sun_display_value(sun);
+    self.valueLabels[1].text = hp_display_value(hp);
+    self.valueLabels[2].text = integer_display_value(atk);
+    self.valueLabels[3].text = integer_display_value(cd);
+}
+
+- (void)onPanelPan:(UIPanGestureRecognizer *)pan {
+    if (!gPanel) return;
+    CGPoint now = screen_point(pan, gPanel);
+    if (pan.state == UIGestureRecognizerStateBegan) gPanLast = now;
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        gPanel.center = CGPointMake(gPanel.center.x + now.x - gPanLast.x,
+                                    gPanel.center.y + now.y - gPanLast.y);
+        gPanLast = now;
+    }
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled) {
+        CGPoint target = constrained_center_for_window(gPanel, gPanel.center,
+                                                        screen_bounds_for_window(gPanel), NO);
+        [UIView animateWithDuration:0.20 animations:^{
+            gPanel.center = target;
+        }];
+    }
+}
+
+- (void)closeTapped {
     if (gPanel) gPanel.hidden = YES;
 }
 
-- (void)sliderChanged:(UISlider *)s {
-    int v = (int)lroundf(s.value);
-    if (s.tag >= 2 && v < 1) v = 1;   // 攻速/冷却下限 1, 防除零
+- (void)segmentChanged:(UISegmentedControl *)control {
+    if (!gEnabled) {
+        gEnabled = YES;
+        self.masterSwitch.on = YES;
+    }
 
-    UILabel *lab = self.valueLabels[s.tag];
-    lab.text = [NSString stringWithFormat:@"%d", v];
-
-    switch (s.tag) {
-        case 0: gSun = v; break;
-        case 1: gHP  = v; break;
-        case 2: gAtk = v; break;
-        case 3: gCd  = v; break;
+    if (control == self.sunControl) {
+        switch (control.selectedSegmentIndex) {
+            case 0: gSun = -1; break;
+            case 1: gSun = 0; break;
+            case 2: gSun = 25; break;
+            case 3: gSun = 50; break;
+            default: break;
+        }
+    } else if (control == self.hpControl) {
+        switch (control.selectedSegmentIndex) {
+            case 0: gHP = -1; break;
+            case 1: gHP = 1000; break;
+            case 2: gHP = 10000; break;
+            case 3: gHP = 100000; break;
+            case 4: gHP = 0x00FFFFFF; break;
+            default: break;
+        }
     }
     apply_table();
+    [self refreshControls];
+}
+
+- (void)stepperChanged:(UIStepper *)stepper {
+    if (!gEnabled) {
+        gEnabled = YES;
+        self.masterSwitch.on = YES;
+    }
+
+    int value = MAX((int)stepper.value, 1);
+    if (stepper == self.atkControl) {
+        gAtk = value;
+    } else if (stepper == self.cdControl) {
+        gCd = value;
+    }
+    apply_table();
+    [self refreshControls];
+}
+
+- (void)atkOriginalTapped {
+    gAtk = -1;
+    apply_table();
+    [self refreshControls];
+}
+
+- (void)cdOriginalTapped {
+    gCd = -1;
+    apply_table();
+    [self refreshControls];
+}
+
+- (void)masterChanged:(UISwitch *)sender {
+    gEnabled = sender.isOn;
+    apply_table();
+    [self refreshControls];
 }
 
 - (void)applyTapped {
     gEnabled = YES;
+    self.masterSwitch.on = YES;
     int n = apply_table();
+    [self refreshControls];
 
     UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleLight];
     [h impactOccurred];
 
-    if (gPanel) {
-        gPanel.hidden = YES;
-    }
+    if (gPanel) gPanel.hidden = YES;
     plog(@"手动应用 %d 项", n);
 }
 
 - (void)resetTapped {
-    gSun = 0; gHP = 0x00FFFFFF; gAtk = 1; gCd = 1; gEnabled = YES;
-    const CGFloat vals[4] = {(CGFloat)gSun, (CGFloat)gHP, (CGFloat)gAtk, (CGFloat)gCd};
-    for (int i = 0; i < 4; i++) {
-        UISlider *s = self.sliders[i];
-        s.value = vals[i];
-        [self sliderChanged:s];
-    }
+    gSun = -1;
+    gHP = -1;
+    gAtk = -1;
+    gCd = -1;
+    gEnabled = YES;
+    self.masterSwitch.on = YES;
+    apply_table();
+    [self refreshControls];
 }
 @end
 
@@ -296,12 +661,31 @@ static PVZToggle *gT = nil;
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)g {
-    UIView *ball = g.view;
-    CGPoint p = [g translationInView:ball.superview];
-    ball.center = CGPointMake(ball.center.x + p.x, ball.center.y + p.y);
-    [g setTranslation:CGPointZero inView:ball.superview];
+    if (!gBallWin) return;
+    CGPoint now = screen_point(g, gBallWin);
+    if (g.state == UIGestureRecognizerStateBegan) gPanLast = now;
+    if (g.state == UIGestureRecognizerStateChanged) {
+        CGPoint center = CGPointMake(gBallWin.center.x + now.x - gPanLast.x,
+                                     gBallWin.center.y + now.y - gPanLast.y);
+        gBallWin.center = constrained_center_for_window(gBallWin, center,
+                                                        screen_safe_rect_for_window(gBallWin), NO);
+        gPanLast = now;
+    }
+    if (g.state == UIGestureRecognizerStateEnded ||
+        g.state == UIGestureRecognizerStateCancelled) {
+        CGPoint target = constrained_center_for_window(gBallWin, gBallWin.center,
+                                                        screen_safe_rect_for_window(gBallWin), YES);
+        [UIView animateWithDuration:0.22
+                              delay:0
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            gBallWin.center = target;
+        } completion:nil];
+    }
 }
-@end// ═══════════ 存档修改 ═══════════
+@end
+
+// ═══════════ 存档修改 ═══════════
 // 存档是明文 JSON 无校验: Documents/userdata/user1_json.dat
 // 注意: 游戏运行中会把内存里的旧值回写, 所以改完需要重启 App
 static NSString *save_path(void) {
@@ -351,25 +735,30 @@ static void install_ui(void) {
     gVC = [PVZPanelVC new];
 
     // ── 悬浮球窗口: 尺寸只包住球, 不覆盖全屏 ──
-    const CGFloat BS = 56;
+    const CGFloat BS = 48;
     gBallWin = [[PassthroughWindow alloc] initWithWindowScene:scene];
-    gBallWin.frame = CGRectMake(10, 150, BS, BS);
     gBallWin.windowLevel = 3001;
     gBallWin.backgroundColor = [UIColor clearColor];
     gBallWin.rootViewController = [UIViewController new];
     gBallWin.rootViewController.view.backgroundColor = [UIColor clearColor];
+    CGRect safe = screen_safe_rect_for_window(gBallWin);
+    gBallWin.frame = CGRectMake(CGRectGetMinX(safe) + 12,
+                                CGRectGetMinY(safe) + 120, BS, BS);
 
     UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
     ball.frame = CGRectMake(0, 0, BS, BS);
-    ball.backgroundColor = [UIColor colorWithRed:0.35 green:0.60 blue:1.0 alpha:0.92];
+    ball.backgroundColor = pvzGreen();
     ball.layer.cornerRadius = BS / 2;
+    ball.layer.cornerCurve = kCACornerCurveContinuous;
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
-    ball.layer.shadowOpacity = 0.4;
-    ball.layer.shadowRadius = 10;
+    ball.layer.shadowOpacity = 0.35;
+    ball.layer.shadowRadius = 9;
     ball.layer.shadowOffset = CGSizeMake(0, 3);
-    ball.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
-    [ball setTitle:@"P" forState:UIControlStateNormal];
-    [ball setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    UIImageSymbolConfiguration *leafConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:21 weight:UIImageSymbolWeightSemibold];
+    [ball setImage:[UIImage systemImageNamed:@"leaf.fill" withConfiguration:leafConfig]
+           forState:UIControlStateNormal];
+    ball.tintColor = [UIColor whiteColor];
     [ball addTarget:[PVZToggle shared]
              action:@selector(onBallTap)
    forControlEvents:UIControlEventTouchUpInside];
@@ -380,20 +769,29 @@ static void install_ui(void) {
 
     [gBallWin.rootViewController.view addSubview:ball];
 
-    // ── 面板窗口: 尺寸只包住卡片 ──
+    // ── 面板窗口: 卡片尺寸并居中屏幕 ──
     gPanel = [[PassthroughWindow alloc] initWithWindowScene:scene];
     gPanel.windowLevel = 3002;
     gPanel.backgroundColor = [UIColor clearColor];
     gPanel.rootViewController = gVC;
+    [gVC loadViewIfNeeded];
+    const CGFloat panelWidth = 360;
+    const CGFloat panelHeight = 620;
+    CGRect bounds = screen_bounds_for_window(gPanel);
+    gPanel.frame = CGRectMake(CGRectGetMidX(bounds) - panelWidth / 2,
+                              CGRectGetMidY(bounds) - panelHeight / 2,
+                              panelWidth, panelHeight);
     gPanel.hidden = YES;
 
     [gBallWin setHidden:NO];
     [gPanel setHidden:NO];
     gPanel.hidden = YES;
 
-    plog(@"UI 已安装 ballWin=%.0fx%.0f", gBallWin.frame.size.width,
-         gBallWin.frame.size.height);
-}// 到期时间必须落在 int32 内, 否则按 32 位读成负数 -> 显示 1970 年
+    plog(@"UI 已安装 ballWin=%.0fx%.0f panel=%.0fx%.0f", gBallWin.frame.size.width,
+         gBallWin.frame.size.height, gPanel.frame.size.width, gPanel.frame.size.height);
+}
+
+// 到期时间必须落在 int32 内, 否则按 32 位读成负数 -> 显示 1970 年
 static const int32_t EXPIRY_FAR = 2145916800;  // 2038-01-01
 
 static void fix_save_times(void) {
