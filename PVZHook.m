@@ -513,6 +513,16 @@ static UISegmentedControl *make_segmented_control(NSArray<NSString *> *items, UI
         NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
         NSForegroundColorAttributeName: [UIColor whiteColor]
     } forState:UIControlStateSelected];
+    // 按下(高亮)时也保持白字, 否则浅色模式下按住的分段是一块不透明浅色, 文字看不见
+    [control setTitleTextAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [UIColor whiteColor]
+    } forState:UIControlStateHighlighted];
+    [control setTitleTextAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [UIColor whiteColor]
+    } forState:UIControlStateSelected | UIControlStateHighlighted];
+    control.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [control addTarget:target action:action forControlEvents:UIControlEventValueChanged];
     [row addSubview:control];
     return control;
@@ -527,6 +537,7 @@ static UISegmentedControl *make_segmented_control(NSArray<NSString *> *items, UI
 @property (nonatomic) CGFloat scrollContentHeight;
 @property (nonatomic, strong) UIButton *applyButton;
 @property (nonatomic, strong) CAGradientLayer *applyGradient;
+@property (nonatomic, strong) UIView *applyBack;
 @property (nonatomic) BOOL panelPresented;
 @property (nonatomic) CGPoint panelPanLast;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
@@ -705,7 +716,7 @@ static NSInteger hp_segment_index(int value) {
     self.dmgControl = make_segmented_control(@[@"原版", @"2倍", @"5倍", @"10倍", @"灰烬"], rows[3], accent, self, segmentAction);
 
 
-    UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *apply = [UIButton buttonWithType:UIButtonTypeCustom];   // Custom: 不让系统按下时改透明度/重排图层
     apply.frame = CGRectMake(PVZRowInset, applyY, rowWidth, buttonHeight);
     apply.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [apply setTitle:@"立即应用到所有植物" forState:UIControlStateNormal];
@@ -721,7 +732,19 @@ static NSInteger hp_segment_index(int value) {
         (__bridge id)[UIColor colorWithRed:0.42 green:0.82 blue:0.30 alpha:1.0].CGColor,
         (__bridge id)[UIColor colorWithRed:0.28 green:0.64 blue:0.20 alpha:1.0].CGColor
     ];
-    [apply.layer insertSublayer:self.applyGradient atIndex:0];
+    // 渐变放在按钮后面的独立视图里, 不塞进按钮自己的图层, 避免按下时盖住文字
+    UIView *applyBack = [[UIView alloc] initWithFrame:apply.frame];
+    applyBack.autoresizingMask = apply.autoresizingMask;
+    applyBack.userInteractionEnabled = NO;
+    applyBack.layer.cornerRadius = 14;
+    applyBack.layer.cornerCurve = kCACornerCurveContinuous;
+    applyBack.clipsToBounds = YES;
+    [applyBack.layer addSublayer:self.applyGradient];
+    self.applyGradient.frame = applyBack.bounds;
+    [scroll addSubview:applyBack];
+    self.applyBack = applyBack;
+    apply.backgroundColor = [UIColor clearColor];
+    [apply setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.75] forState:UIControlStateHighlighted];
     [apply addTarget:self action:@selector(primaryPressed:)
     forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
     [apply addTarget:self action:@selector(primaryReleased:)
@@ -732,7 +755,7 @@ static NSInteger hp_segment_index(int value) {
     self.applyButton = apply;
     [scroll addSubview:apply];
 
-    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeCustom];
     reset.frame = CGRectMake(PVZRowInset, resetY, rowWidth, buttonHeight);
     reset.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [reset setTitle:@"还原原版数值" forState:UIControlStateNormal];
@@ -775,7 +798,7 @@ static NSInteger hp_segment_index(int value) {
     layout_glass_layers(self.cardWash, self.cardRim, self.cardGlass.bounds, PVZPanelRadius);
     self.cardContainer.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.cardContainer.bounds
                                                                      cornerRadius:PVZPanelRadius].CGPath;
-    self.applyGradient.frame = self.applyButton.bounds;
+    self.applyGradient.frame = self.applyBack.bounds;
     [CATransaction commit];
 
     self.scroll.contentSize = CGSizeMake(CGRectGetWidth(bounds), self.scrollContentHeight);
@@ -886,6 +909,7 @@ static NSInteger hp_segment_index(int value) {
 - (void)primaryPressed:(UIButton *)button {
     [UIView animateWithDuration:0.10 delay:0 options:interactive_animation_options() animations:^{
         button.transform = CGAffineTransformMakeScale(0.97, 0.97);
+        if (button == self.applyButton) self.applyBack.transform = button.transform;
     } completion:nil];
 }
 
@@ -893,6 +917,7 @@ static NSInteger hp_segment_index(int value) {
     [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.64 initialSpringVelocity:0.5
                         options:interactive_animation_options() animations:^{
         button.transform = CGAffineTransformIdentity;
+        if (button == self.applyButton) self.applyBack.transform = CGAffineTransformIdentity;
     } completion:nil];
 }
 
@@ -1191,6 +1216,8 @@ static void install_ui(void) {
     gPanel = [[PassthroughWindow alloc] initWithWindowScene:scene];
     gPanel.windowLevel = 3002;
     gPanel.backgroundColor = [UIColor clearColor];
+    gPanel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;   // 游戏是浅色模式, 面板强制深色
+    gBallWin.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     gPanel.opaque = NO;
     gPanel.rootViewController = gVC;
     [gVC loadViewIfNeeded];
