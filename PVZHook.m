@@ -1,6 +1,8 @@
 // PVZHook.dylib — PvZ 3.19.0 运行时数值面板
 // 关键约束(实测): 植物表 __DATA/__data, vm 0x103ace5c0, stride 0x30, 53 项
-//   +0x10 冷却档  +0x14 冷却变体  +0x18 阳光  +0x1C 生命  +0x20 标记  +0x24 攻击间隔  +0x28 名称指针
+//   与原版 PvZ PlantDefinition 一致(已对照 3.19.0 二进制核实):
+//   +0x10 动画类型(勿改, 改了贴图崩) +0x14 卡片序号 +0x18 阳光 +0x1C 冷却(厘秒) +0x20 子类 +0x24 攻击/产出间隔 +0x28 名称指针
+//   生命值不在表里, 由植物初始化代码写入 Plant+0x54
 // 冷却为 0 会 fdiv 除零 -> inf -> 转 int 越界 -> PAC 崩溃, 所以冷却下限 1
 
 #import <Foundation/Foundation.h>
@@ -230,7 +232,6 @@ static int apply_table(void) {
         write_u32(row, 0x18, requested_value(requestedSun, value_from_backup(i, 0x18)));
         write_u32(row, 0x1C, requested_value(requestedHP, value_from_backup(i, 0x1C)));
         write_u32(row, 0x24, atk_value(requestedAtk, value_from_backup(i, 0x24)));
-        write_u32(row, 0x10, requested_value(requestedCd, value_from_backup(i, 0x10)));
         n++;
     }
 
@@ -243,7 +244,7 @@ static int apply_table(void) {
         BOOL verified = afterSun == requested_value(requestedSun, value_from_backup(0, 0x18)) &&
                         afterHP == requested_value(requestedHP, value_from_backup(0, 0x1C)) &&
                         afterAtk == atk_value(requestedAtk, value_from_backup(0, 0x24)) &&
-                        afterCd == requested_value(requestedCd, value_from_backup(0, 0x10));
+                        afterCd == value_from_backup(0, 0x10);
         plog(@"写后第一行 seed=%u 阳光=%u 生命=%u 攻速=%u 冷却=%u 验证=%@",
              afterSeed, afterSun, afterHP, afterAtk, afterCd,
              verified ? @"成功" : @"失败");
@@ -543,10 +544,10 @@ static NSString *sun_display_value(int value) {
     return value == -1 ? @"原版" : [NSString stringWithFormat:@"%d", value];
 }
 
+// gHP 现在表示冷却时间 +0x1C (厘秒)
 static NSString *hp_display_value(int value) {
     if (value == -1) return @"原版";
-    if (value == 0x00FFFFFF) return @"无敌";
-    return [NSString stringWithFormat:@"%d", value];
+    return [NSString stringWithFormat:@"%.1f 秒", value / 100.0];
 }
 
 static NSString *integer_display_value(int value) {
@@ -563,10 +564,9 @@ static NSInteger sun_segment_index(int value) {
 
 static NSInteger hp_segment_index(int value) {
     if (value == -1) return 0;
-    if (value == 1000) return 1;
-    if (value == 10000) return 2;
-    if (value == 100000) return 3;
-    if (value == 0x00FFFFFF) return 4;
+    if (value == 10) return 1;
+    if (value == 100) return 2;
+    if (value == 300) return 3;
     return UISegmentedControlNoSegment;
 }
 
@@ -578,9 +578,9 @@ static NSInteger hp_segment_index(int value) {
     self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.view.clipsToBounds = NO;
 
-    NSArray<NSString *> *names = @[@"阳光价格", @"植物生命", @"攻击速度", @"冷却档位", @"子弹伤害"];
-    NSArray<NSString *> *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效",
-                                   @"暂不可用，正在定位真实冷却表", @"豌豆、西瓜等所有子弹"];
+    NSArray<NSString *> *names = @[@"阳光价格", @"冷却时间", @"攻击速度", @"子弹伤害"];
+    NSArray<NSString *> *hints = @[@"种植所需阳光", @"种下后卡片恢复时间", @"新种下的植物生效",
+                                   @"豌豆、西瓜等所有子弹"];
     const CGFloat rowHeight = 96;
     const CGFloat rowGap = 10;
     const CGFloat masterHeight = 62;
@@ -699,25 +699,10 @@ static NSInteger hp_segment_index(int value) {
 
     SEL segmentAction = @selector(segmentChanged:);
     self.sunControl = make_segmented_control(@[@"原版", @"1", @"25", @"50"], rows[0], accent, self, segmentAction);
-    self.hpControl = make_segmented_control(@[@"原版", @"1000", @"1万", @"10万", @"无敌"], rows[1], accent, self, segmentAction);
+    self.hpControl = make_segmented_control(@[@"原版", @"0.1秒", @"1秒", @"3秒"], rows[1], accent, self, segmentAction);
     self.atkControl = make_segmented_control(@[@"原版", @"2倍", @"3倍", @"5倍"], rows[2], accent, self, segmentAction);
-    self.dmgControl = make_segmented_control(@[@"原版", @"2倍", @"5倍", @"10倍", @"秒杀"], rows[4], accent, self, segmentAction);
+    self.dmgControl = make_segmented_control(@[@"原版", @"2倍", @"5倍", @"10倍", @"灰烬"], rows[3], accent, self, segmentAction);
 
-    UIView *cooldownRow = rows[3];
-    self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PVZRowInset, 52, 96, 34)];
-    self.cdControl.minimumValue = 0;   // 作为档位下标
-    self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
-    self.cdControl.stepValue = 1;
-    self.cdControl.tintColor = accent;
-    [self.cdControl addTarget:self action:@selector(stepperChanged:)
-             forControlEvents:UIControlEventValueChanged];
-    [cooldownRow addSubview:self.cdControl];
-
-    self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(rowWidth - PVZRowInset - 76, 52, 76, 34)];
-    self.cdOriginalButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    [self.cdOriginalButton addTarget:self action:@selector(cdOriginalTapped)
-                    forControlEvents:UIControlEventTouchUpInside];
-    [cooldownRow addSubview:self.cdOriginalButton];
 
     UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
     apply.frame = CGRectMake(PVZRowInset, applyY, rowWidth, buttonHeight);
@@ -826,16 +811,12 @@ static NSInteger hp_segment_index(int value) {
     int dmg = gEnabled ? gDmg : -1;
     self.dmgControl.selectedSegmentIndex = dmg == 2 ? 1 : dmg == 5 ? 2 : dmg == 10 ? 3 : dmg == 9999 ? 4 : 0;
     self.dmgControl.enabled = (gProj != NULL);
-    self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
-    self.cdControl.value = cd_tier_index(cd == -1 ? first_original_value(0x10) : (uint32_t)cd);
-    self.cdControl.enabled = NO;   // 档位只是下标, 真实冷却时间在别处, 暂时停用
-    [self refreshOriginalButton:self.cdOriginalButton selected:cd == -1];
+    (void)cd;
 
     self.valueLabels[0].text = sun_display_value(sun);
     self.valueLabels[1].text = hp_display_value(hp);
     self.valueLabels[2].text = atk == -1 ? @"原版" : [NSString stringWithFormat:@"%d 倍", atk];
-    self.valueLabels[3].text = integer_display_value(cd);
-    self.valueLabels[4].text = !gProj ? @"未找到" : dmg == -1 ? @"原版" : dmg == 9999 ? @"秒杀" : [NSString stringWithFormat:@"%d 倍", dmg];
+    self.valueLabels[3].text = !gProj ? @"未找到" : dmg == -1 ? @"原版" : dmg == 9999 ? @"灰烬" : [NSString stringWithFormat:@"%d 倍", dmg];
 
     for (UILabel *badge in self.valueLabels) {
         CGRect frame = badge.frame;
@@ -932,10 +913,9 @@ static NSInteger hp_segment_index(int value) {
     } else if (control == self.hpControl) {
         switch (control.selectedSegmentIndex) {
             case 0: gHP = -1; break;
-            case 1: gHP = 1000; break;
-            case 2: gHP = 10000; break;
-            case 3: gHP = 100000; break;
-            case 4: gHP = 0x00FFFFFF; break;
+            case 1: gHP = 10; break;
+            case 2: gHP = 100; break;
+            case 3: gHP = 300; break;
             default: break;
         }
     } else if (control == self.atkControl) {
