@@ -97,9 +97,9 @@ GADAd 8, USRVInitializeState 7, STKVASTAsset 7, Nimble 7, FMPD 7, FBAdEvent 7
 
 即：Unity Ads（USRV）、AppLovin（AL/ISAdQuality）、Google Mobile Ads（GAD）、Facebook Audience Network（FBAd）、IronSource（IS）、Mintegral（MTG）、Amazon（AWS）、Firebase（FIR）、AppsFlyer（APM）、Adjust（ABT）、Chartboost（TJ）。
 
-## 游戏数值：植物定义表（重要）
+## 游戏数值：植物定义表（重要，2026-12-19 对照主二进制修正）
 
-游戏逻辑虽是 C++，但植物数值表是**静态可定位**的（`__DATA/__data`）：
+游戏逻辑是 C++，但植物数值表是**静态可定位**的（`__DATA/__data`），结构与原版 PvZ 的 `PlantDefinition` 一致：
 
 | 项 | 值 |
 |---|---|
@@ -108,26 +108,48 @@ GADAd 8, USRVInitializeState 7, STKVASTAsset 7, Nimble 7, FMPD 7, FBAdEvent 7
 | 文件偏移 | `0x3ace5c0`（`__TEXT` fileoff=0，故相同） |
 | 步长 | `0x30` |
 | 有效项 | 53 |
+| 运行时地址 | `_dyld_get_image_header(主程序) + 0x3ace5c0` |
 
 字段布局（arm64）：
 
-| 偏移 | 含义 | 豌豆射手原版值 |
-|---|---|---|
-| `+0x00` | seedType | 0 |
-| `+0x10` | cooldownClass | 4 |
-| `+0x14` | cooldownAlt | 0 |
-| `+0x18` | **sun cost** | 100 |
-| `+0x1C` | **HP** | 750 |
-| `+0x20` | flag | 1 |
-| `+0x24` | **attack interval** | 150 |
-| `+0x28` | namePtr（相对 adrp 基址，勿动） | — |
+| 偏移 | 含义 | 豌豆 / 向日葵 / 樱桃 / 坚果 | 可改？ |
+|---|---|---|---|
+| `+0x00` | seedType | 0 / 1 / 2 / 3 | 否 |
+| `+0x08` | 图像指针（运行时填） | — | 否 |
+| `+0x10` | **reanimType 动画类型** | 4 / 7 / 10 / 5 | **否，改了必崩** |
+| `+0x14` | packetIndex 卡片图序号 | 0 / 1 / 3 / 2 | 否 |
+| `+0x18` | **阳光** | 100 / 50 / 150 / 50 | 可以（原表就有 0，如小喷菇） |
+| `+0x1C` | **冷却（厘秒）** | 750 / 750 / 5000 / 3000 | 可以，建议 ≥10 |
+| `+0x20` | subclass（射手=1） | 1 / 0 / 0 / 0 | 否 |
+| `+0x24` | **攻击/产出间隔（厘秒）** | 150 / 2500 / 0 / 0 | 可以，种下时拷进植物对象，只对新种的生效；太小会被射击动画吃掉，建议 ≥15 |
+| `+0x28` | 名称指针 | — | 否 |
 
-前 8 项 sun cost 与标准 PvZ 吻合：100 / 50 / 150 / 50 / 25 / 175 / 150 / 200。
+> 旧版本把 `+0x1C` 标成「生命」、`+0x10` 标成「冷却档」，都是错的：写「生命=0xFFFFFF」实际是把冷却设成 46 小时，卡片卡死。
 
-**两条硬约束**（实测崩溃所得）：
+**生命值不在表里**：由植物初始化代码直接写入植物对象 `Plant+0x54`，例如坚果 4000 在 `0x10034b504`（`mov w8,#0xfa0; str w8,[x9,#0x54]`）、高坚果 8000 在 `0x10034b5c0`。要改生命得 hook 代码或运行时遍历植物对象。
 
-1. **`+0x10` / `+0x14` 冷却字段不能设 0**。`pvz +0x6b3fe8` 处 `ldr s1, [x8, #0x38]` 之后 `fdiv` 除零 → `inf` → 转 int 越界 → PAC 失败崩溃（`EXC_BAD_ACCESS at 0x4677594b79514179`，ASCII `FwYKyQAy`）。
-2. **改文件必崩**。`__DATA` 段受 const seal，磁盘上改动触发 `SIGKILL - CODESIGNING code=2`（栈顶 `dyld3::MachOLoaded::walkChain`）。只能运行时改内存。
+## 子弹伤害表
+
+原版 `ProjectileDefinition {int type; int imageRow; int damage;}`，步长 12：
+
+| 项 | 值 |
+|---|---|
+| 文件偏移 / vmaddr | `0x3acefec` / `0x103acefec` |
+| 特征 | type 0..3 的伤害 20 / 20 / 40 / 80（豌豆、寒冰、卷心菜、西瓜） |
+
+PVZHook 运行时按特征搜，不写死地址；伤害在命中时读表，改完立即生效。
+
+## 实测崩溃与坑
+
+1. **改 `+0x10` 崩在 `0x1006b3fe8`**。反汇编看这里是贴图 UV 计算：`ldr x8,[x2,#0x50]` 取纹理对象，`ldr s1,[x8,#0x38]` 读纹理宽。动画类型错了 → 选到错误的图像对象 → `x8` 是野指针，崩在 `ldr` 本身（还没到 `fdiv`）。崩溃地址像 ASCII（`FwYKyQAy`、`tring:  `）是把字符串内容当指针读了。早先「冷却设 0 除零崩」的结论是误判。
+2. 改成表里存在但不对的 `+0x10` 值，会跳进堆地址（`KERN_PROTECTION_FAILURE`，Instruction Abort）。
+3. **改文件必崩**：任何被代码签名覆盖的页改了都会 `SIGKILL - CODESIGNING code=2`（页哈希不匹配），只能运行时改内存。`__DATA` 本来可写，**写完不要 mprotect 回只读**，同页还有游戏自己要写的数据。
+4. **触摸**：游戏的 `EAGLView` / `CCEAGLView` 处理 touches 时会读 `event.allTouches`，悬浮窗上的手指也会被当成游戏触摸（拖球时场景跟着动）。PVZHook 替换这两个类的 touches 方法，事件里有手指落在我们的窗口上就不交给游戏。
+5. **UI**：游戏是浅色模式，悬浮窗要 `overrideUserInterfaceStyle = Dark`，否则分段控件按住时是一块浅色不透明块。含 `UIVisualEffectView` 的父视图不要设 alpha < 1，模糊会失效变纯色（悬浮球“变淡”改为调着色层和图标透明度）。
+
+## 主二进制
+
+Release `pvz-3.19.0` 附件 `pvz-3.19.0.bin.xz`（解压后 sha256 `41f990118dc1db409ab00a5b40ee41383bdad80901465cdbc3fa81c678332d4b`），只有 1 页 FairPlay 标记，可直接静态分析。
 
 ## 存档结构
 
