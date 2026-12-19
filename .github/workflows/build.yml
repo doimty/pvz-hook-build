@@ -3,13 +3,23 @@ name: Build PVZHook
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'headers/**'
+      - '**.md'
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-15
     steps:
+      # 头文件目录近 5300 个文件、6MB，构建完全用不到；
+      # 用 sparse-checkout 只取构建需要的文件，避免每次 checkout 拖满
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            PVZHook.m
+            .github
+          sparse-checkout-cone-mode: false
 
       - name: Build dylib (arm64, iOS 15)
         run: |
