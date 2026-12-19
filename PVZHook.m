@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <libkern/OSCacheControl.h>
 
 #define LOGP "/tmp/PVZHook.log"
 
@@ -26,7 +27,7 @@ static int gSun = 0, gHP = 0x00FFFFFF, gAtk = 1, gCd = 1;
 static BOOL gEnabled = YES;
 
 static inline void flush_icache(void *p, size_t n) {
-    __builtin___clear_cache((char *)p, (char *)p + n);
+    sys_icache_invalidate((void *)p, n);
 }
 
 // 在 pvz 镜像里定位 __data 段里那张植物表
