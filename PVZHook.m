@@ -28,10 +28,10 @@ static const uint32_t STRIDE    = 0x30;
 static const int      COUNT     = 53;
 enum { ORIGINAL_TABLE_BYTES = 53 * 0x30 };
 
-static int gSun = 0;
-static int gHP = 0x00FFFFFF;
-static int gAtk = 1;
-static int gCd = 1;
+static int gSun = -1;   // -1 = 原版
+static int gHP = -1;
+static int gAtk = -1;
+static int gCd = -1;
 static BOOL gEnabled = YES;
 
 static uint8_t gOriginalTable[ORIGINAL_TABLE_BYTES];
@@ -275,7 +275,7 @@ static NSString *integer_display_value(int value) {
 
 static NSInteger sun_segment_index(int value) {
     if (value == -1) return 0;
-    if (value == 0) return 1;
+    if (value == 1) return 1;
     if (value == 25) return 2;
     if (value == 50) return 3;
     return UISegmentedControlNoSegment;
@@ -297,14 +297,15 @@ static NSInteger hp_segment_index(int value) {
     self.view.backgroundColor = [UIColor clearColor];
 
     const CGFloat W = 360;
-    const CGFloat H = 620;
+    const CGFloat H = 620;   // 内容总高
+    CGFloat VH = MIN(H, UIScreen.mainScreen.bounds.size.height - 24);  // 可见高度, 横屏会更矮
     const CGFloat PAD = 16;
     UIColor *accent = pvzGreen();
 
-    self.view.frame = CGRectMake(0, 0, W, H);
-    self.preferredContentSize = CGSizeMake(W, H);
+    self.view.frame = CGRectMake(0, 0, W, VH);
+    self.preferredContentSize = CGSizeMake(W, VH);
 
-    UIView *shadow = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, H)];
+    UIView *shadow = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, VH)];
     shadow.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.01];
     shadow.layer.cornerRadius = 20;
     shadow.layer.cornerCurve = kCACornerCurveContinuous;
@@ -316,7 +317,7 @@ static NSInteger hp_segment_index(int value) {
 
     UIVisualEffectView *card = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-    card.frame = CGRectMake(0, 0, W, H);
+    card.frame = CGRectMake(0, 0, W, VH);
     card.layer.cornerRadius = 20;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.borderWidth = 1.0;
@@ -366,24 +367,35 @@ static NSInteger hp_segment_index(int value) {
     line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     [card.contentView addSubview:line];
 
+    // 标题栏以下放进滚动视图, 屏幕放不下时可滚动
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 78, W, VH - 78)];
+    scroll.contentSize = CGSizeMake(W, H);
+    scroll.contentInset = UIEdgeInsetsMake(-78, 0, 0, 0);
+    scroll.contentOffset = CGPointMake(0, 78);
+    scroll.showsVerticalScrollIndicator = YES;
+    scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    scroll.alwaysBounceVertical = NO;
+    scroll.delaysContentTouches = NO;
+    [card.contentView addSubview:scroll];
+
     UILabel *masterTitle = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 87, 220, 20)];
     masterTitle.text = @"启用修改";
     masterTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     masterTitle.textColor = [UIColor whiteColor];
-    [card.contentView addSubview:masterTitle];
+    [scroll addSubview:masterTitle];
 
     UILabel *masterHint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 108, 250, 17)];
     masterHint.text = @"关闭后全部恢复备份里的原值";
     masterHint.font = [UIFont systemFontOfSize:12];
     masterHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
-    [card.contentView addSubview:masterHint];
+    [scroll addSubview:masterHint];
 
     self.masterSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(W - PAD - 51, 88, 51, 31)];
     self.masterSwitch.on = gEnabled;
     self.masterSwitch.onTintColor = accent;
     [self.masterSwitch addTarget:self action:@selector(masterChanged:)
                 forControlEvents:UIControlEventValueChanged];
-    [card.contentView addSubview:self.masterSwitch];
+    [scroll addSubview:self.masterSwitch];
 
     self.valueLabels = [NSMutableArray arrayWithCapacity:4];
     NSArray *names = @[@"阳光价格", @"植物生命", @"攻击间隔", @"冷却档位"];
@@ -398,35 +410,35 @@ static NSInteger hp_segment_index(int value) {
         name.text = names[i];
         name.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
         name.textColor = [UIColor colorWithWhite:1.0 alpha:0.94];
-        [card.contentView addSubview:name];
+        [scroll addSubview:name];
 
         UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y + 20, 230, 17)];
         hint.text = hints[i];
         hint.font = [UIFont systemFontOfSize:12];
         hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
-        [card.contentView addSubview:hint];
+        [scroll addSubview:hint];
 
         UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(W - PAD - 132, y, 132, 20)];
         value.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
         value.textColor = accent;
         value.textAlignment = NSTextAlignmentRight;
-        [card.contentView addSubview:value];
+        [scroll addSubview:value];
         [self.valueLabels addObject:value];
     }
 
-    self.sunControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"0", @"25", @"50"]];
+    self.sunControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"1", @"25", @"50"]];
     self.sunControl.frame = CGRectMake(PAD, rowStart + 38, W - PAD * 2, 36);
     style_segmented_control(self.sunControl, accent);
     [self.sunControl addTarget:self action:@selector(segmentChanged:)
               forControlEvents:UIControlEventValueChanged];
-    [card.contentView addSubview:self.sunControl];
+    [scroll addSubview:self.sunControl];
 
     self.hpControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"1000", @"1万", @"10万", @"无敌"]];
     self.hpControl.frame = CGRectMake(PAD, rowStart + rowHeight + 38, W - PAD * 2, 36);
     style_segmented_control(self.hpControl, accent);
     [self.hpControl addTarget:self action:@selector(segmentChanged:)
              forControlEvents:UIControlEventValueChanged];
-    [card.contentView addSubview:self.hpControl];
+    [scroll addSubview:self.hpControl];
 
     self.atkControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 2 + 38, 96, 44)];
     self.atkControl.minimumValue = 1;
@@ -435,7 +447,7 @@ static NSInteger hp_segment_index(int value) {
     self.atkControl.tintColor = accent;
     [self.atkControl addTarget:self action:@selector(stepperChanged:)
               forControlEvents:UIControlEventValueChanged];
-    [card.contentView addSubview:self.atkControl];
+    [scroll addSubview:self.atkControl];
 
     self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 3 + 38, 96, 44)];
     self.cdControl.minimumValue = 1;
@@ -444,17 +456,17 @@ static NSInteger hp_segment_index(int value) {
     self.cdControl.tintColor = accent;
     [self.cdControl addTarget:self action:@selector(stepperChanged:)
              forControlEvents:UIControlEventValueChanged];
-    [card.contentView addSubview:self.cdControl];
+    [scroll addSubview:self.cdControl];
 
     self.atkOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 2 + 38, 76, 44)];
     [self.atkOriginalButton addTarget:self action:@selector(atkOriginalTapped)
                      forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:self.atkOriginalButton];
+    [scroll addSubview:self.atkOriginalButton];
 
     self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 3 + 38, 76, 44)];
     [self.cdOriginalButton addTarget:self action:@selector(cdOriginalTapped)
                     forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:self.cdOriginalButton];
+    [scroll addSubview:self.cdOriginalButton];
 
     UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
     apply.frame = CGRectMake(PAD, 494, W - PAD * 2, 46);
@@ -465,7 +477,7 @@ static NSInteger hp_segment_index(int value) {
     apply.layer.cornerRadius = 12;
     [apply addTarget:self action:@selector(applyTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:apply];
+    [scroll addSubview:apply];
 
     UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
     reset.frame = CGRectMake(PAD, 548, W - PAD * 2, 44);
@@ -476,7 +488,7 @@ static NSInteger hp_segment_index(int value) {
     reset.layer.cornerRadius = 12;
     [reset addTarget:self action:@selector(resetTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:reset];
+    [scroll addSubview:reset];
 
     [self refreshControls];
 }
@@ -550,7 +562,7 @@ static NSInteger hp_segment_index(int value) {
     if (control == self.sunControl) {
         switch (control.selectedSegmentIndex) {
             case 0: gSun = -1; break;
-            case 1: gSun = 0; break;
+            case 1: gSun = 1; break;  // 0 会崩(疑似除零), 最低 1
             case 2: gSun = 25; break;
             case 3: gSun = 50; break;
             default: break;
@@ -674,7 +686,7 @@ static PVZToggle *gT = nil;
     if (g.state == UIGestureRecognizerStateEnded ||
         g.state == UIGestureRecognizerStateCancelled) {
         CGPoint target = constrained_center_for_window(gBallWin, gBallWin.center,
-                                                        screen_safe_rect_for_window(gBallWin), YES);
+                                                        screen_safe_rect_for_window(gBallWin), NO);
         [UIView animateWithDuration:0.22
                               delay:0
                             options:UIViewAnimationOptionCurveEaseOut
@@ -775,8 +787,8 @@ static void install_ui(void) {
     gPanel.backgroundColor = [UIColor clearColor];
     gPanel.rootViewController = gVC;
     [gVC loadViewIfNeeded];
-    const CGFloat panelWidth = 360;
-    const CGFloat panelHeight = 620;
+    const CGFloat panelWidth = gVC.preferredContentSize.width;
+    const CGFloat panelHeight = gVC.preferredContentSize.height;
     CGRect bounds = screen_bounds_for_window(gPanel);
     gPanel.frame = CGRectMake(CGRectGetMidX(bounds) - panelWidth / 2,
                               CGRectGetMidY(bounds) - panelHeight / 2,
