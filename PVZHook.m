@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
@@ -74,6 +75,83 @@ static void compute_cd_tiers(const uint8_t *table) {
 static int cd_tier_index(uint32_t v) {
     for (int k = 0; k < gCdTierCount; k++) if (gCdTiers[k] == v) return k;
     return 0;
+}
+
+// 攻击间隔: gAtk 表示加速倍数 (2/3/5), 间隔 = 原值/倍数, 下限 15 (太小会被射击动画卡住, 看起来无效)
+static uint32_t atk_value(int mult, uint32_t original) {
+    if (mult <= 1) return original;
+    uint32_t v = original / (uint32_t)mult;
+    return v < 15 ? 15 : v;
+}
+
+// ═══════════ 子弹伤害表 ═══════════
+// 与原版 PvZ 相同的 ProjectileDefinition {type, imageRow, damage}, stride 12
+// 运行时在 pvz 镜像的数据段里按特征 (0..3 号伤害 20/20/40/80) 搜索, 找不到就不改
+typedef struct { int32_t type, row, damage; } PVZProjDef;
+static PVZProjDef *gProj = NULL;
+static int gProjCount = 0;
+static int32_t gProjOrig[64];
+static BOOL gProjSearched = NO;
+static int gDmg = -1;   // -1 原版, 其余为倍数, 9999 = 秒杀
+
+static PVZProjDef *scan_proj(uint8_t *p, unsigned long size, int *outCount) {
+    if (!p || size < 12 * 4) return NULL;
+    for (unsigned long off = 0; off + 12 * 4 <= size; off += 4) {
+        PVZProjDef *d = (PVZProjDef *)(p + off);
+        if (d[0].type != 0 || d[1].type != 1 || d[2].type != 2 || d[3].type != 3) continue;
+        if (d[0].damage != 20 || d[1].damage != 20 || d[2].damage != 40 || d[3].damage != 80) continue;
+        int n = 0;
+        while ((unsigned long)(off + (n + 1) * 12) <= size && n < 64 && d[n].type == n &&
+               d[n].damage > 0 && d[n].damage < 10000) n++;
+        *outCount = n;
+        return d;
+    }
+    return NULL;
+}
+
+static void find_proj_table(void) {
+    if (gProjSearched) return;
+    gProjSearched = YES;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "/pvz.app/pvz")) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        const char *segs[][2] = {{"__DATA", "__data"}, {"__DATA", "__const"}, {"__DATA_CONST", "__const"}, {"__TEXT", "__const"}};
+        for (int k = 0; k < 4 && !gProj; k++) {
+            unsigned long size = 0;
+            uint8_t *p = getsectiondata(h, segs[k][0], segs[k][1], &size);
+            int n = 0;
+            PVZProjDef *d = scan_proj(p, size, &n);
+            if (d) {
+                gProj = d; gProjCount = n;
+                for (int j = 0; j < n; j++) gProjOrig[j] = d[j].damage;
+                plog(@"找到子弹表 %s,%s +0x%lx 共 %d 项", segs[k][0], segs[k][1],
+                     (unsigned long)((uint8_t *)d - (uint8_t *)h), n);
+            }
+        }
+        break;
+    }
+    if (!gProj) plog(@"未找到子弹伤害表");
+}
+
+static void apply_damage(BOOL enabled) {
+    find_proj_table();
+    if (!gProj) return;
+    int req = enabled ? gDmg : -1;
+    long ps = sysconf(_SC_PAGESIZE); if (ps <= 0) ps = 16384;
+    uintptr_t b = (uintptr_t)gProj, e = b + (uintptr_t)gProjCount * 12;
+    uintptr_t pg = b & ~(uintptr_t)(ps - 1);
+    size_t len = (e - pg + (size_t)ps - 1) & ~((size_t)ps - 1);
+    if (mprotect((void *)pg, len, PROT_READ | PROT_WRITE) != 0) {
+        plog(@"子弹表 mprotect 失败 (%s)，放弃", strerror(errno));
+        return;
+    }
+    for (int j = 0; j < gProjCount; j++) {
+        int32_t o = gProjOrig[j];
+        int32_t v = req == -1 ? o : (req == 9999 ? 9999 : o * req);
+        gProj[j].damage = v;
+    }
+    plog(@"子弹伤害已写入 倍数=%d 豌豆=%d", req, gProj[0].damage);
 }
 
 static uint32_t requested_value(int requested, uint32_t original) {
@@ -150,7 +228,7 @@ static int apply_table(void) {
         if (seed >= (uint32_t)COUNT) continue;   // 空槽
         write_u32(row, 0x18, requested_value(requestedSun, value_from_backup(i, 0x18)));
         write_u32(row, 0x1C, requested_value(requestedHP, value_from_backup(i, 0x1C)));
-        write_u32(row, 0x24, requested_value(requestedAtk, value_from_backup(i, 0x24)));
+        write_u32(row, 0x24, atk_value(requestedAtk, value_from_backup(i, 0x24)));
         write_u32(row, 0x10, requested_value(requestedCd, value_from_backup(i, 0x10)));
         n++;
     }
@@ -163,7 +241,7 @@ static int apply_table(void) {
     if (beforeSeed < (uint32_t)COUNT) {
         BOOL verified = afterSun == requested_value(requestedSun, value_from_backup(0, 0x18)) &&
                         afterHP == requested_value(requestedHP, value_from_backup(0, 0x1C)) &&
-                        afterAtk == requested_value(requestedAtk, value_from_backup(0, 0x24)) &&
+                        afterAtk == atk_value(requestedAtk, value_from_backup(0, 0x24)) &&
                         afterCd == requested_value(requestedCd, value_from_backup(0, 0x10));
         plog(@"写后第一行 seed=%u 阳光=%u 生命=%u 攻速=%u 冷却=%u 验证=%@",
              afterSeed, afterSun, afterHP, afterAtk, afterCd,
@@ -176,6 +254,7 @@ static int apply_table(void) {
     plog(@"已应用 %d 项 阳光%d 生命%d 攻速%d 冷却%d 总开关%@", n,
          requestedSun, requestedHP, requestedAtk, requestedCd,
          gEnabled ? @"开" : @"关");
+    apply_damage(gEnabled);
     return n;
 }
 
@@ -281,7 +360,8 @@ static void style_segmented_control(UISegmentedControl *control, UIColor *accent
 @property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
 @property (nonatomic, strong) UISegmentedControl *sunControl;
 @property (nonatomic, strong) UISegmentedControl *hpControl;
-@property (nonatomic, strong) UIStepper *atkControl;
+@property (nonatomic, strong) UISegmentedControl *atkControl;
+@property (nonatomic, strong) UISegmentedControl *dmgControl;
 @property (nonatomic, strong) UIStepper *cdControl;
 @property (nonatomic, strong) UISwitch *masterSwitch;
 @property (nonatomic, strong) UIButton *atkOriginalButton;
@@ -326,7 +406,7 @@ static NSInteger hp_segment_index(int value) {
     self.view.backgroundColor = [UIColor clearColor];
 
     const CGFloat W = 360;
-    const CGFloat H = 620;   // 内容总高
+    const CGFloat H = 708;   // 内容总高
     CGFloat VH = MIN(H, UIScreen.mainScreen.bounds.size.height - 24);  // 可见高度, 横屏会更矮
     const CGFloat PAD = 16;
     UIColor *accent = pvzGreen();
@@ -427,12 +507,12 @@ static NSInteger hp_segment_index(int value) {
     [scroll addSubview:self.masterSwitch];
 
     self.valueLabels = [NSMutableArray arrayWithCapacity:4];
-    NSArray *names = @[@"阳光价格", @"植物生命", @"攻击间隔", @"冷却档位"];
-    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"数值越小出手越快", @"只在游戏自带的档位间切换"];
+    NSArray *names = @[@"阳光价格", @"植物生命", @"攻击速度", @"冷却档位", @"子弹伤害"];
+    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效", @"只在游戏自带的档位间切换", @"豌豆、西瓜等所有子弹"];
     const CGFloat rowStart = 132;
     const CGFloat rowHeight = 88;
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         CGFloat y = rowStart + i * rowHeight;
 
         UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y, 190, 20)];
@@ -469,14 +549,19 @@ static NSInteger hp_segment_index(int value) {
              forControlEvents:UIControlEventValueChanged];
     [scroll addSubview:self.hpControl];
 
-    self.atkControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 2 + 38, 96, 44)];
-    self.atkControl.minimumValue = 1;
-    self.atkControl.maximumValue = 1000000;
-    self.atkControl.stepValue = 1;
-    self.atkControl.tintColor = accent;
-    [self.atkControl addTarget:self action:@selector(stepperChanged:)
+    self.atkControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"2倍", @"3倍", @"5倍"]];
+    self.atkControl.frame = CGRectMake(PAD, rowStart + rowHeight * 2 + 38, W - PAD * 2, 36);
+    style_segmented_control(self.atkControl, accent);
+    [self.atkControl addTarget:self action:@selector(segmentChanged:)
               forControlEvents:UIControlEventValueChanged];
     [scroll addSubview:self.atkControl];
+
+    self.dmgControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"2倍", @"5倍", @"10倍", @"秒杀"]];
+    self.dmgControl.frame = CGRectMake(PAD, rowStart + rowHeight * 4 + 38, W - PAD * 2, 36);
+    style_segmented_control(self.dmgControl, accent);
+    [self.dmgControl addTarget:self action:@selector(segmentChanged:)
+              forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:self.dmgControl];
 
     self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 3 + 38, 96, 44)];
     self.cdControl.minimumValue = 0;   // 作为档位下标
@@ -487,10 +572,6 @@ static NSInteger hp_segment_index(int value) {
              forControlEvents:UIControlEventValueChanged];
     [scroll addSubview:self.cdControl];
 
-    self.atkOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 2 + 38, 76, 44)];
-    [self.atkOriginalButton addTarget:self action:@selector(atkOriginalTapped)
-                     forControlEvents:UIControlEventTouchUpInside];
-    [scroll addSubview:self.atkOriginalButton];
 
     self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 3 + 38, 76, 44)];
     [self.cdOriginalButton addTarget:self action:@selector(cdOriginalTapped)
@@ -498,7 +579,7 @@ static NSInteger hp_segment_index(int value) {
     [scroll addSubview:self.cdOriginalButton];
 
     UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-    apply.frame = CGRectMake(PAD, 494, W - PAD * 2, 46);
+    apply.frame = CGRectMake(PAD, 582, W - PAD * 2, 46);
     [apply setTitle:@"立即应用到所有植物" forState:UIControlStateNormal];
     [apply setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     apply.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -509,7 +590,7 @@ static NSInteger hp_segment_index(int value) {
     [scroll addSubview:apply];
 
     UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
-    reset.frame = CGRectMake(PAD, 548, W - PAD * 2, 44);
+    reset.frame = CGRectMake(PAD, 636, W - PAD * 2, 44);
     [reset setTitle:@"还原原版数值" forState:UIControlStateNormal];
     [reset setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.78] forState:UIControlStateNormal];
     reset.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
@@ -548,16 +629,19 @@ static NSInteger hp_segment_index(int value) {
 
     self.sunControl.selectedSegmentIndex = sun_segment_index(sun);
     self.hpControl.selectedSegmentIndex = hp_segment_index(hp);
-    self.atkControl.value = MIN(MAX((double)(atk == -1 ? MAX(first_original_value(0x24), 1) : atk), 1.0), self.atkControl.maximumValue);
+    self.atkControl.selectedSegmentIndex = atk == 2 ? 1 : atk == 3 ? 2 : atk == 5 ? 3 : 0;
+    int dmg = gEnabled ? gDmg : -1;
+    self.dmgControl.selectedSegmentIndex = dmg == 2 ? 1 : dmg == 5 ? 2 : dmg == 10 ? 3 : dmg == 9999 ? 4 : 0;
+    self.dmgControl.enabled = (gProj != NULL);
     self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
     self.cdControl.value = cd_tier_index(cd == -1 ? first_original_value(0x10) : (uint32_t)cd);
-    [self refreshOriginalButton:self.atkOriginalButton selected:atk == -1];
     [self refreshOriginalButton:self.cdOriginalButton selected:cd == -1];
 
     self.valueLabels[0].text = sun_display_value(sun);
     self.valueLabels[1].text = hp_display_value(hp);
-    self.valueLabels[2].text = integer_display_value(atk);
+    self.valueLabels[2].text = atk == -1 ? @"原版" : [NSString stringWithFormat:@"%d 倍", atk];
     self.valueLabels[3].text = integer_display_value(cd);
+    self.valueLabels[4].text = !gProj ? @"未找到" : dmg == -1 ? @"原版" : dmg == 9999 ? @"秒杀" : [NSString stringWithFormat:@"%d 倍", dmg];
 }
 
 - (void)onPanelPan:(UIPanGestureRecognizer *)pan {
@@ -606,6 +690,14 @@ static NSInteger hp_segment_index(int value) {
             case 4: gHP = 0x00FFFFFF; break;
             default: break;
         }
+    } else if (control == self.atkControl) {
+        const int m[4] = {-1, 2, 3, 5};
+        NSInteger k = control.selectedSegmentIndex;
+        if (k >= 0 && k < 4) gAtk = m[k];
+    } else if (control == self.dmgControl) {
+        const int m[5] = {-1, 2, 5, 10, 9999};
+        NSInteger k = control.selectedSegmentIndex;
+        if (k >= 0 && k < 5) gDmg = m[k];
     }
     apply_table();
     [self refreshControls];
@@ -618,9 +710,8 @@ static NSInteger hp_segment_index(int value) {
     }
 
     int value = MAX((int)stepper.value, 1);
-    if (stepper == self.atkControl) {
-        gAtk = value;
-    } else if (stepper == self.cdControl) {
+    (void)value;
+    if (stepper == self.cdControl) {
         if (gCdTierCount == 0) return;
         int idx = MIN(MAX((int)stepper.value, 0), gCdTierCount - 1);
         gCd = (int)gCdTiers[idx];
@@ -666,6 +757,7 @@ static NSInteger hp_segment_index(int value) {
     gHP = -1;
     gAtk = -1;
     gCd = -1;
+    gDmg = -1;
     gEnabled = YES;
     self.masterSwitch.on = YES;
     apply_table();
