@@ -1,0 +1,33 @@
+name: Build PVZHook
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build dylib (arm64, iOS 15)
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=15.0 \
+            -dynamiclib -fobjc-arc -O2 -fno-exceptions \
+            -isysroot "$SDK" \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/PVZHook.dylib \
+            -o PVZHook.dylib PVZHook.m
+          ls -l PVZHook.dylib
+          xcrun --sdk iphoneos otool -L PVZHook.dylib
+          xcrun --sdk iphoneos codesign -dvvv PVZHook.dylib || true
+          shasum -a 256 PVZHook.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PVZHook-dylib
+          path: PVZHook.dylib
