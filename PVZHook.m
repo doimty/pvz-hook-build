@@ -1192,7 +1192,6 @@ static void install_ui(void) {
     gBallWin.center = constrained_center_for_window(gBallWin, gBallWin.center, safe);
 
     UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
-    ball.adjustsImageWhenHighlighted = NO;
     ball.frame = CGRectMake(0, 0, ballSize, ballSize);
     ball.layer.allowsGroupOpacity = NO;
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -1202,7 +1201,7 @@ static void install_ui(void) {
     UIImageSymbolConfiguration *leafConfig =
         [UIImageSymbolConfiguration configurationWithPointSize:21 weight:UIImageSymbolWeightSemibold];
     UIImage *leaf = [UIImage systemImageNamed:@"leaf.fill" withConfiguration:leafConfig];
-    [ball setImage:[leaf imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
+    // 图标用独立 UIImageView 放在玻璃上面; 用按钮自带 image 时, 按下会重排子视图, 图标被玻璃盖住成纯绿球
     ball.tintColor = [UIColor whiteColor];
     ball.accessibilityLabel = @"植物属性面板";
 
@@ -1219,6 +1218,12 @@ static void install_ui(void) {
     layout_glass_layers(wash, rim, ball.bounds, ballRadius);
     ball.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:ball.bounds cornerRadius:ballRadius].CGPath;
     [CATransaction commit];
+    UIImageView *leafView = [[UIImageView alloc] initWithImage:[leaf imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    leafView.contentMode = UIViewContentModeCenter;
+    leafView.frame = ball.bounds;
+    leafView.userInteractionEnabled = NO;
+    leafView.tintAdjustmentMode = UIViewTintAdjustmentModeNormal;
+    [ball addSubview:leafView];   // 在 glass 之上
     [ballRoot addSubview:ball];
     [[PVZToggle shared] attachBall:ball glass:glass wash:wash];
 
