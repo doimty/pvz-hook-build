@@ -8,7 +8,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 
-#define LOGP @"/tmp/PVZHook.log"
+#define LOGP "/tmp/PVZHook.log"
 
 static void plog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
