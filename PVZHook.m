@@ -1053,17 +1053,26 @@ static PVZToggle *gT = nil;
     [self performSelector:@selector(dimBall) withObject:nil afterDelay:3.0 inModes:@[NSRunLoopCommonModes]];
 }
 
+// 注意: 不能改 ball.alpha —— 含 UIVisualEffectView 的父视图 alpha < 1 时模糊会失效, 变成一块不透明色。
+// 这里只改着色层和图标的透明度来做“变淡”。
+- (void)setBallDimmed:(BOOL)dim duration:(NSTimeInterval)d {
+    BOOL reduced = UIAccessibilityIsReduceTransparencyEnabled();
+    UIColor *tint = reduced ? [UIColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:(dim ? 0.55 : 1.0)]
+                            : [pvzGreen() colorWithAlphaComponent:(dim ? 0.22 : 0.55)];
+    [UIView animateWithDuration:d delay:0 options:interactive_animation_options() animations:^{
+        self.ballGlass.contentView.backgroundColor = tint;
+        self.ball.tintColor = [UIColor colorWithWhite:1.0 alpha:(dim ? 0.55 : 1.0)];
+    } completion:nil];
+    self.ballWash.opacity = dim ? 0.5 : 1.0;
+}
+
 - (void)wakeBall {
     [self cancelBallIdle];
-    [UIView animateWithDuration:0.12 delay:0 options:interactive_animation_options() animations:^{
-        self.ball.alpha = 1.0;
-    } completion:nil];
+    [self setBallDimmed:NO duration:0.12];
 }
 
 - (void)dimBall {
-    [UIView animateWithDuration:0.25 delay:0 options:interactive_animation_options() animations:^{
-        self.ball.alpha = 0.6;
-    } completion:nil];
+    [self setBallDimmed:YES duration:0.25];
 }
 
 - (void)attachBall:(UIButton *)ball glass:(UIVisualEffectView *)glass wash:(CAGradientLayer *)wash {
@@ -1183,6 +1192,7 @@ static void install_ui(void) {
     gBallWin.center = constrained_center_for_window(gBallWin, gBallWin.center, safe);
 
     UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
+    ball.adjustsImageWhenHighlighted = NO;
     ball.frame = CGRectMake(0, 0, ballSize, ballSize);
     ball.layer.allowsGroupOpacity = NO;
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
