@@ -5,6 +5,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
@@ -263,9 +264,13 @@ static int apply_table(void) {
 // 这里只让子视图自己接收触摸，窗口本身永不拦截
 
 // 用屏幕坐标计算拖动位移（窗口本身在移动，不能用窗口内坐标）
-static CGPoint screen_point(UIGestureRecognizer *g, UIWindow *w) {
-    CGPoint p = [g locationInView:w];
-    return [w convertPoint:p toCoordinateSpace:w.screen.coordinateSpace];
+static id<UICoordinateSpace> screen_space_for_window(UIWindow *window) {
+    return window.windowScene.coordinateSpace ?: (window.screen ?: UIScreen.mainScreen).coordinateSpace;
+}
+
+static CGPoint screen_point(UIGestureRecognizer *gesture, UIWindow *window) {
+    return [window convertPoint:[gesture locationInView:window]
+              toCoordinateSpace:screen_space_for_window(window)];
 }
 static CGPoint gPanLast;
 
@@ -287,10 +292,12 @@ static UIWindow *gPanel = nil;
 static UIWindow *gBallWin = nil;
 static PVZPanelVC *gVC = nil;
 
+static const CGFloat PVZPanelRadius = 28.0;
+static const CGFloat PVZHeaderHeight = 76.0;
+static const CGFloat PVZRowInset = 12.0;
+
 static CGRect screen_bounds_for_window(UIWindow *window) {
-    UIWindowScene *scene = window.windowScene;
-    if (scene) return scene.coordinateSpace.bounds;
-    return UIScreen.mainScreen.bounds;
+    return screen_space_for_window(window).bounds;
 }
 
 static UIEdgeInsets screen_safe_insets_for_window(UIWindow *window) {
@@ -314,7 +321,7 @@ static CGRect screen_safe_rect_for_window(UIWindow *window) {
 }
 
 static CGPoint constrained_center_for_window(UIWindow *window, CGPoint center,
-                                             CGRect bounds, BOOL snapToEdge) {
+                                             CGRect bounds) {
     CGFloat halfWidth = CGRectGetWidth(window.bounds) * 0.5;
     CGFloat halfHeight = CGRectGetHeight(window.bounds) * 0.5;
     CGFloat minX = CGRectGetMinX(bounds) + halfWidth;
@@ -326,9 +333,6 @@ static CGPoint constrained_center_for_window(UIWindow *window, CGPoint center,
         center.x = CGRectGetMidX(bounds);
     } else {
         center.x = MIN(MAX(center.x, minX), maxX);
-        if (snapToEdge) {
-            center.x = center.x <= CGRectGetMidX(bounds) ? minX : maxX;
-        }
     }
 
     if (minY > maxY) {
@@ -339,24 +343,190 @@ static CGPoint constrained_center_for_window(UIWindow *window, CGPoint center,
     return center;
 }
 
+static CGPoint displayed_center_for_window(UIWindow *window) {
+    CALayer *presentation = window.layer.presentationLayer;
+    return presentation ? presentation.position : window.center;
+}
+
+static void begin_window_drag(UIWindow *window) {
+    CGPoint center = displayed_center_for_window(window);
+    [window.layer removeAllAnimations];
+    [UIView performWithoutAnimation:^{ window.center = center; }];
+}
+
+static UIViewAnimationOptions interactive_animation_options(void) {
+    return UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction;
+}
+
+static void settle_window_drag(UIWindow *window, UIPanGestureRecognizer *pan, UIView *scaledView) {
+    CGPoint target = window.center;
+    if (pan.state == UIGestureRecognizerStateEnded) {
+        id<UICoordinateSpace> space = screen_space_for_window(window);
+        CGPoint origin = [window convertPoint:CGPointZero toCoordinateSpace:space];
+        CGPoint velocity = [window convertPoint:[pan velocityInView:window] toCoordinateSpace:space];
+        target.x += (velocity.x - origin.x) * 0.12;
+        target.y += (velocity.y - origin.y) * 0.12;
+    }
+    target = constrained_center_for_window(window, target, screen_safe_rect_for_window(window));
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0
+                        options:interactive_animation_options() animations:^{
+        window.center = target;
+        if (scaledView) scaledView.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
 static UIColor *pvzGreen(void) {
     return [UIColor colorWithRed:0.36 green:0.75 blue:0.25 alpha:1.0];
 }
 
-static void style_segmented_control(UISegmentedControl *control, UIColor *accent) {
+static void selection_feedback(void) {
+    static UISelectionFeedbackGenerator *feedback;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ feedback = [UISelectionFeedbackGenerator new]; });
+    [feedback selectionChanged];
+}
+
+static UIVisualEffectView *make_glass_view(CGRect frame, CGFloat radius) {
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:nil];
+    glass.frame = frame;
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.clipsToBounds = YES;
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    return glass;
+}
+
+static CAGradientLayer *make_glass_wash(void) {
+    CAGradientLayer *wash = [CAGradientLayer layer];
+    wash.startPoint = CGPointMake(0.5, 0.0);
+    wash.endPoint = CGPointMake(0.5, 1.0);
+    wash.colors = @[
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.035].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.005].CGColor,
+        (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.12].CGColor
+    ];
+    wash.locations = @[@0.0, @0.45, @1.0];
+    return wash;
+}
+
+static CAGradientLayer *make_glass_rim(void) {
+    CAGradientLayer *rim = [CAGradientLayer layer];
+    rim.type = kCAGradientLayerAxial;
+    rim.colors = @[
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.62].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.22].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.02].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.05].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
+        (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.50].CGColor
+    ];
+    rim.locations = @[@0.0, @0.18, @0.40, @0.62, @0.84, @1.0];
+
+    CAShapeLayer *stroke = [CAShapeLayer layer];
+    stroke.fillColor = NULL;
+    stroke.strokeColor = [UIColor whiteColor].CGColor;
+    stroke.lineWidth = 1.0;
+    rim.mask = stroke;
+    return rim;
+}
+
+static void layout_glass_layers(CAGradientLayer *wash, CAGradientLayer *rim,
+                                CGRect bounds, CGFloat radius) {
+    wash.frame = bounds;
+    rim.frame = bounds;
+    CAShapeLayer *stroke = (CAShapeLayer *)rim.mask;
+    stroke.frame = rim.bounds;
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat height = CGRectGetHeight(bounds);
+    CGFloat inset = stroke.lineWidth * 0.5;
+    if (width <= stroke.lineWidth || height <= stroke.lineWidth) {
+        stroke.path = NULL;
+        return;
+    }
+
+    CGFloat rise = MIN(height, width * 1.19);
+    CGFloat offsetX = rise / (2.0 * 1.19 * width);
+    CGFloat offsetY = rise / (2.0 * height);
+    rim.startPoint = CGPointMake(0.5 - offsetX, 0.5 - offsetY);
+    rim.endPoint = CGPointMake(0.5 + offsetX, 0.5 + offsetY);
+    stroke.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(stroke.bounds, inset, inset)
+                                             cornerRadius:MAX(radius - inset, 0.0)].CGPath;
+}
+
+static void update_glass_material(UIVisualEffectView *glass, CAGradientLayer *wash, UIColor *tint) {
+    static UIBlurEffect *blur;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]; });
+
+    BOOL reduced = UIAccessibilityIsReduceTransparencyEnabled();
+    glass.effect = reduced ? nil : blur;
+    glass.contentView.backgroundColor = reduced
+        ? [UIColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:1.0] : tint;
+    wash.hidden = reduced;
+}
+
+static CGSize panel_size_for_window(UIWindow *window, CGFloat contentHeight) {
+    CGRect safe = screen_safe_rect_for_window(window);
+    return CGSizeMake(MIN(360.0, MAX(1.0, CGRectGetWidth(safe) - 24.0)),
+                      MIN(contentHeight, MAX(1.0, CGRectGetHeight(safe) - 24.0)));
+}
+
+static UILabel *make_ui_label(CGRect frame, NSString *text, CGFloat size,
+                              UIFontWeight weight, UIColor *color) {
+    UILabel *label = [[UILabel alloc] initWithFrame:frame];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:size weight:weight];
+    label.textColor = color;
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    return label;
+}
+
+static UIView *make_setting_row(CGRect frame, NSString *title, NSString *hint, BOOL hasBadge) {
+    UIView *row = [[UIView alloc] initWithFrame:frame];
+    row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    row.layer.cornerRadius = 16.0;
+    row.layer.cornerCurve = kCACornerCurveContinuous;
+    row.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    CGFloat width = CGRectGetWidth(frame) - 2.0 * PVZRowInset;
+    [row addSubview:make_ui_label(CGRectMake(PVZRowInset, 10, width - (hasBadge ? 110 : 62), 20),
+                                 title, 15, UIFontWeightSemibold, [UIColor whiteColor])];
+    [row addSubview:make_ui_label(CGRectMake(PVZRowInset, 32, width - (hasBadge ? 0 : 62), 17),
+                                 hint, 12, UIFontWeightRegular, [UIColor colorWithWhite:1.0 alpha:0.60])];
+    return row;
+}
+
+static UISegmentedControl *make_segmented_control(NSArray<NSString *> *items, UIView *row,
+                                                  UIColor *accent, id target, SEL action) {
+    UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:items];
+    control.frame = CGRectMake(PVZRowInset, 52, CGRectGetWidth(row.bounds) - 2.0 * PVZRowInset, 34);
+    control.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     control.selectedSegmentTintColor = accent;
-    control.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    control.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
     [control setTitleTextAttributes:@{
-        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium],
-        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.72]
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightRegular],
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.75]
     } forState:UIControlStateNormal];
     [control setTitleTextAttributes:@{
-        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
         NSForegroundColorAttributeName: [UIColor whiteColor]
     } forState:UIControlStateSelected];
+    [control addTarget:target action:action forControlEvents:UIControlEventValueChanged];
+    [row addSubview:control];
+    return control;
 }
 
 @interface PVZPanelVC : UIViewController
+@property (nonatomic, strong) UIView *cardContainer;
+@property (nonatomic, strong) UIVisualEffectView *cardGlass;
+@property (nonatomic, strong) CAGradientLayer *cardWash;
+@property (nonatomic, strong) CAGradientLayer *cardRim;
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic) CGFloat scrollContentHeight;
+@property (nonatomic, strong) UIButton *applyButton;
+@property (nonatomic, strong) CAGradientLayer *applyGradient;
+@property (nonatomic) BOOL panelPresented;
+@property (nonatomic) CGPoint panelPanLast;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
 @property (nonatomic, strong) UISegmentedControl *sunControl;
 @property (nonatomic, strong) UISegmentedControl *hpControl;
@@ -366,6 +536,7 @@ static void style_segmented_control(UISegmentedControl *control, UIColor *accent
 @property (nonatomic, strong) UISwitch *masterSwitch;
 @property (nonatomic, strong) UIButton *atkOriginalButton;
 @property (nonatomic, strong) UIButton *cdOriginalButton;
+- (void)setPanelVisible:(BOOL)visible;
 @end
 
 static NSString *sun_display_value(int value) {
@@ -404,203 +575,224 @@ static NSInteger hp_segment_index(int value) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
+    self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.view.clipsToBounds = NO;
 
-    const CGFloat W = 360;
-    const CGFloat H = 708;   // 内容总高
-    CGFloat VH = MIN(H, UIScreen.mainScreen.bounds.size.height - 24);  // 可见高度, 横屏会更矮
-    const CGFloat PAD = 16;
+    NSArray<NSString *> *names = @[@"阳光价格", @"植物生命", @"攻击速度", @"冷却档位", @"子弹伤害"];
+    NSArray<NSString *> *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效",
+                                   @"暂不可用，正在定位真实冷却表", @"豌豆、西瓜等所有子弹"];
+    const CGFloat rowHeight = 96;
+    const CGFloat rowGap = 10;
+    const CGFloat masterHeight = 62;
+    const CGFloat buttonHeight = 48;
+    const CGFloat headerInset = 16;
+    CGFloat firstRowY = PVZRowInset + masterHeight + rowGap;
+    CGFloat applyY = firstRowY + names.count * (rowHeight + rowGap);
+    CGFloat resetY = applyY + buttonHeight + rowGap;
+    self.scrollContentHeight = resetY + buttonHeight + PVZRowInset;
     UIColor *accent = pvzGreen();
 
-    self.view.frame = CGRectMake(0, 0, W, VH);
-    self.preferredContentSize = CGSizeMake(W, VH);
+    CGSize size = panel_size_for_window(gPanel, PVZHeaderHeight + self.scrollContentHeight);
+    CGFloat width = size.width;
+    CGFloat rowWidth = width - 2.0 * PVZRowInset;
+    self.view.frame = CGRectMake(0, 0, width, size.height);
+    self.preferredContentSize = size;
 
-    UIView *shadow = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, VH)];
-    shadow.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.01];
-    shadow.layer.cornerRadius = 20;
-    shadow.layer.cornerCurve = kCACornerCurveContinuous;
-    shadow.layer.shadowColor = [UIColor blackColor].CGColor;
-    shadow.layer.shadowOpacity = 0.42;
-    shadow.layer.shadowRadius = 24;
-    shadow.layer.shadowOffset = CGSizeMake(0, 10);
-    [self.view addSubview:shadow];
+    UIView *container = [[UIView alloc] initWithFrame:self.view.bounds];
+    container.clipsToBounds = NO;
+    container.layer.allowsGroupOpacity = NO;
+    container.layer.shadowColor = [UIColor colorWithRed:0.18 green:0.20 blue:0.28 alpha:1.0].CGColor;
+    container.layer.shadowOpacity = 0.5;
+    container.layer.shadowRadius = 18.0;
+    container.layer.shadowOffset = CGSizeMake(0, 8);
+    self.cardContainer = container;
+    [self.view addSubview:container];
 
-    UIVisualEffectView *card = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-    card.frame = CGRectMake(0, 0, W, VH);
-    card.layer.cornerRadius = 20;
-    card.layer.cornerCurve = kCACornerCurveContinuous;
-    card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
-    card.clipsToBounds = YES;
-    card.contentView.backgroundColor = [UIColor colorWithRed:0.02 green:0.05 blue:0.03 alpha:0.36];
-    [self.view addSubview:card];
+    self.cardGlass = make_glass_view(container.bounds, PVZPanelRadius);
+    [container addSubview:self.cardGlass];
+    self.cardWash = make_glass_wash();
+    [self.cardGlass.contentView.layer addSublayer:self.cardWash];
+    self.cardRim = make_glass_rim();
+    [container.layer addSublayer:self.cardRim];
+    update_glass_material(self.cardGlass, self.cardWash, [UIColor colorWithWhite:0.0 alpha:0.38]);
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(panelTransparencyChanged:)
+                                                 name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
 
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 78)];
-    header.backgroundColor = [UIColor colorWithRed:0.36 green:0.75 blue:0.25 alpha:0.10];
-    [card.contentView addSubview:header];
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 13, 230, 24)];
-    title.text = @"植物属性";
-    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-    title.textColor = [UIColor whiteColor];
-    [header addSubview:title];
-
-    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 40, 250, 18)];
-    sub.text = @"实时修改 · 改动后立即生效";
-    sub.font = [UIFont systemFontOfSize:12];
-    sub.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
-    [header addSubview:sub];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, PVZHeaderHeight)];
+    header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.cardGlass.contentView addSubview:header];
+    [header addSubview:make_ui_label(CGRectMake(headerInset, 14, width - 84, 24), @"植物属性",
+                                    19, UIFontWeightSemibold, [UIColor whiteColor])];
+    [header addSubview:make_ui_label(CGRectMake(headerInset, 40, width - 84, 18), @"实时修改 · 改动后立即生效",
+                                    12, UIFontWeightRegular, [UIColor colorWithWhite:1.0 alpha:0.60])];
 
     UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(onPanelPan:)];
-    panelPan.cancelsTouchesInView = NO;
     [header addGestureRecognizer:panelPan];
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(W - PAD - 44, 10, 44, 44);
+    close.frame = CGRectMake(width - headerInset - 44, 12, 44, 44);
+    close.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    close.accessibilityLabel = @"关闭面板";
     UIView *closeBackground = [[UIView alloc] initWithFrame:CGRectMake(7, 7, 30, 30)];
     closeBackground.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     closeBackground.layer.cornerRadius = 15;
     closeBackground.userInteractionEnabled = NO;
-    [close addSubview:closeBackground];
     UIImageSymbolConfiguration *closeConfig =
         [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
     [close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:closeConfig]
             forState:UIControlStateNormal];
+    [close insertSubview:closeBackground atIndex:0];
     close.tintColor = [UIColor colorWithWhite:1.0 alpha:0.78];
     [close addTarget:self action:@selector(closeTapped)
     forControlEvents:UIControlEventTouchUpInside];
-    [card.contentView addSubview:close];
+    [header addSubview:close];
 
-    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(PAD, 77, W - PAD * 2, 1)];
-    line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
-    [card.contentView addSubview:line];
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(headerInset, PVZHeaderHeight - 1, width - headerInset * 2, 1)];
+    line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    line.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [header addSubview:line];
 
-    // 标题栏以下放进滚动视图, 屏幕放不下时可滚动
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 78, W, VH - 78)];
-    scroll.contentSize = CGSizeMake(W, H);
-    scroll.contentInset = UIEdgeInsetsMake(-78, 0, 0, 0);
-    scroll.contentOffset = CGPointMake(0, 78);
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, PVZHeaderHeight, width,
+                                                                        MAX(0, size.height - PVZHeaderHeight))];
+    scroll.contentSize = CGSizeMake(width, self.scrollContentHeight);
+    scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     scroll.showsVerticalScrollIndicator = YES;
     scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
     scroll.alwaysBounceVertical = NO;
     scroll.delaysContentTouches = NO;
-    [card.contentView addSubview:scroll];
+    self.scroll = scroll;
+    [self.cardGlass.contentView addSubview:scroll];
 
-    UILabel *masterTitle = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 87, 220, 20)];
-    masterTitle.text = @"启用修改";
-    masterTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    masterTitle.textColor = [UIColor whiteColor];
-    [scroll addSubview:masterTitle];
-
-    UILabel *masterHint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, 108, 250, 17)];
-    masterHint.text = @"关闭后全部恢复备份里的原值";
-    masterHint.font = [UIFont systemFontOfSize:12];
-    masterHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
-    [scroll addSubview:masterHint];
-
-    self.masterSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(W - PAD - 51, 88, 51, 31)];
+    UIView *masterRow = make_setting_row(CGRectMake(PVZRowInset, PVZRowInset, rowWidth, masterHeight),
+                                         @"启用修改", @"关闭后全部恢复备份里的原值", NO);
+    [scroll addSubview:masterRow];
+    self.masterSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(rowWidth - PVZRowInset - 51, 15.5, 51, 31)];
+    self.masterSwitch.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     self.masterSwitch.on = gEnabled;
     self.masterSwitch.onTintColor = accent;
     [self.masterSwitch addTarget:self action:@selector(masterChanged:)
                 forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.masterSwitch];
+    [masterRow addSubview:self.masterSwitch];
 
-    self.valueLabels = [NSMutableArray arrayWithCapacity:4];
-    NSArray *names = @[@"阳光价格", @"植物生命", @"攻击速度", @"冷却档位", @"子弹伤害"];
-    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效", @"暂不可用，正在定位真实冷却表", @"豌豆、西瓜等所有子弹"];
-    const CGFloat rowStart = 132;
-    const CGFloat rowHeight = 88;
+    self.valueLabels = [NSMutableArray arrayWithCapacity:names.count];
+    NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithCapacity:names.count];
+    for (NSUInteger index = 0; index < names.count; index++) {
+        CGFloat rowY = firstRowY + index * (rowHeight + rowGap);
+        UIView *row = make_setting_row(CGRectMake(PVZRowInset, rowY, rowWidth, rowHeight),
+                                       names[index], hints[index], YES);
+        [scroll addSubview:row];
+        [rows addObject:row];
 
-    for (int i = 0; i < 5; i++) {
-        CGFloat y = rowStart + i * rowHeight;
-
-        UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y, 190, 20)];
-        name.text = names[i];
-        name.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-        name.textColor = [UIColor colorWithWhite:1.0 alpha:0.94];
-        [scroll addSubview:name];
-
-        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(PAD, y + 20, 230, 17)];
-        hint.text = hints[i];
-        hint.font = [UIFont systemFontOfSize:12];
-        hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.56];
-        [scroll addSubview:hint];
-
-        UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(W - PAD - 132, y, 132, 20)];
-        value.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        value.textColor = accent;
-        value.textAlignment = NSTextAlignmentRight;
-        [scroll addSubview:value];
+        const CGFloat badgeHeight = 22;
+        UILabel *value = make_ui_label(CGRectMake(rowWidth - PVZRowInset - 42, 9, 42, badgeHeight),
+                                       nil, 13, UIFontWeightSemibold, accent);
+        value.backgroundColor = [accent colorWithAlphaComponent:0.18];
+        value.layer.cornerRadius = badgeHeight * 0.5;
+        value.clipsToBounds = YES;
+        value.textAlignment = NSTextAlignmentCenter;
+        value.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [row addSubview:value];
         [self.valueLabels addObject:value];
     }
 
-    self.sunControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"1", @"25", @"50"]];
-    self.sunControl.frame = CGRectMake(PAD, rowStart + 38, W - PAD * 2, 36);
-    style_segmented_control(self.sunControl, accent);
-    [self.sunControl addTarget:self action:@selector(segmentChanged:)
-              forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.sunControl];
+    SEL segmentAction = @selector(segmentChanged:);
+    self.sunControl = make_segmented_control(@[@"原版", @"1", @"25", @"50"], rows[0], accent, self, segmentAction);
+    self.hpControl = make_segmented_control(@[@"原版", @"1000", @"1万", @"10万", @"无敌"], rows[1], accent, self, segmentAction);
+    self.atkControl = make_segmented_control(@[@"原版", @"2倍", @"3倍", @"5倍"], rows[2], accent, self, segmentAction);
+    self.dmgControl = make_segmented_control(@[@"原版", @"2倍", @"5倍", @"10倍", @"秒杀"], rows[4], accent, self, segmentAction);
 
-    self.hpControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"1000", @"1万", @"10万", @"无敌"]];
-    self.hpControl.frame = CGRectMake(PAD, rowStart + rowHeight + 38, W - PAD * 2, 36);
-    style_segmented_control(self.hpControl, accent);
-    [self.hpControl addTarget:self action:@selector(segmentChanged:)
-             forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.hpControl];
-
-    self.atkControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"2倍", @"3倍", @"5倍"]];
-    self.atkControl.frame = CGRectMake(PAD, rowStart + rowHeight * 2 + 38, W - PAD * 2, 36);
-    style_segmented_control(self.atkControl, accent);
-    [self.atkControl addTarget:self action:@selector(segmentChanged:)
-              forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.atkControl];
-
-    self.dmgControl = [[UISegmentedControl alloc] initWithItems:@[@"原版", @"2倍", @"5倍", @"10倍", @"秒杀"]];
-    self.dmgControl.frame = CGRectMake(PAD, rowStart + rowHeight * 4 + 38, W - PAD * 2, 36);
-    style_segmented_control(self.dmgControl, accent);
-    [self.dmgControl addTarget:self action:@selector(segmentChanged:)
-              forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.dmgControl];
-
-    self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 3 + 38, 96, 44)];
+    UIView *cooldownRow = rows[3];
+    self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PVZRowInset, 52, 96, 34)];
     self.cdControl.minimumValue = 0;   // 作为档位下标
     self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
     self.cdControl.stepValue = 1;
     self.cdControl.tintColor = accent;
     [self.cdControl addTarget:self action:@selector(stepperChanged:)
              forControlEvents:UIControlEventValueChanged];
-    [scroll addSubview:self.cdControl];
+    [cooldownRow addSubview:self.cdControl];
 
-
-    self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(W - PAD - 76, rowStart + rowHeight * 3 + 38, 76, 44)];
+    self.cdOriginalButton = [self originalButtonWithFrame:CGRectMake(rowWidth - PVZRowInset - 76, 52, 76, 34)];
+    self.cdOriginalButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     [self.cdOriginalButton addTarget:self action:@selector(cdOriginalTapped)
                     forControlEvents:UIControlEventTouchUpInside];
-    [scroll addSubview:self.cdOriginalButton];
+    [cooldownRow addSubview:self.cdOriginalButton];
 
     UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
-    apply.frame = CGRectMake(PAD, 582, W - PAD * 2, 46);
+    apply.frame = CGRectMake(PVZRowInset, applyY, rowWidth, buttonHeight);
+    apply.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [apply setTitle:@"立即应用到所有植物" forState:UIControlStateNormal];
     [apply setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     apply.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    apply.backgroundColor = accent;
-    apply.layer.cornerRadius = 12;
+    apply.layer.cornerRadius = 14;
+    apply.layer.cornerCurve = kCACornerCurveContinuous;
+    apply.clipsToBounds = YES;
+    self.applyGradient = [CAGradientLayer layer];
+    self.applyGradient.startPoint = CGPointMake(0.5, 0.0);
+    self.applyGradient.endPoint = CGPointMake(0.5, 1.0);
+    self.applyGradient.colors = @[
+        (__bridge id)[UIColor colorWithRed:0.42 green:0.82 blue:0.30 alpha:1.0].CGColor,
+        (__bridge id)[UIColor colorWithRed:0.28 green:0.64 blue:0.20 alpha:1.0].CGColor
+    ];
+    [apply.layer insertSublayer:self.applyGradient atIndex:0];
+    [apply addTarget:self action:@selector(primaryPressed:)
+    forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [apply addTarget:self action:@selector(primaryReleased:)
+    forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                     UIControlEventTouchCancel | UIControlEventTouchDragExit];
     [apply addTarget:self action:@selector(applyTapped)
     forControlEvents:UIControlEventTouchUpInside];
+    self.applyButton = apply;
     [scroll addSubview:apply];
 
     UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
-    reset.frame = CGRectMake(PAD, 636, W - PAD * 2, 44);
+    reset.frame = CGRectMake(PVZRowInset, resetY, rowWidth, buttonHeight);
+    reset.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [reset setTitle:@"还原原版数值" forState:UIControlStateNormal];
     [reset setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.78] forState:UIControlStateNormal];
-    reset.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    reset.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     reset.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-    reset.layer.cornerRadius = 12;
+    reset.layer.cornerRadius = 14;
+    reset.layer.cornerCurve = kCACornerCurveContinuous;
     [reset addTarget:self action:@selector(resetTapped)
     forControlEvents:UIControlEventTouchUpInside];
     [scroll addSubview:reset];
 
     [self refreshControls];
+}
+
+- (void)panelTransparencyChanged:(NSNotification *)notification {
+    update_glass_material(self.cardGlass, self.cardWash, [UIColor colorWithWhite:0.0 alpha:0.38]);
+}
+
+- (void)resizePanelIfNeeded {
+    CGSize size = panel_size_for_window(gPanel, PVZHeaderHeight + self.scrollContentHeight);
+    if (CGSizeEqualToSize(gPanel.bounds.size, size)) return;
+    self.preferredContentSize = size;
+    CGRect bounds = gPanel.bounds;
+    bounds.size = size;
+    gPanel.bounds = bounds;
+    gPanel.center = constrained_center_for_window(gPanel, gPanel.center, screen_safe_rect_for_window(gPanel));
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self resizePanelIfNeeded];
+
+    CGRect bounds = self.view.bounds;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.cardContainer.bounds = (CGRect){CGPointZero, bounds.size};
+    self.cardContainer.center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    self.cardGlass.frame = self.cardContainer.bounds;
+    layout_glass_layers(self.cardWash, self.cardRim, self.cardGlass.bounds, PVZPanelRadius);
+    self.cardContainer.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.cardContainer.bounds
+                                                                     cornerRadius:PVZPanelRadius].CGPath;
+    self.applyGradient.frame = self.applyButton.bounds;
+    [CATransaction commit];
+
+    self.scroll.contentSize = CGSizeMake(CGRectGetWidth(bounds), self.scrollContentHeight);
 }
 
 - (UIButton *)originalButtonWithFrame:(CGRect)frame {
@@ -609,6 +801,7 @@ static NSInteger hp_segment_index(int value) {
     [button setTitle:@"原版" forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     button.layer.cornerRadius = 10;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
     return button;
 }
 
@@ -643,32 +836,86 @@ static NSInteger hp_segment_index(int value) {
     self.valueLabels[2].text = atk == -1 ? @"原版" : [NSString stringWithFormat:@"%d 倍", atk];
     self.valueLabels[3].text = integer_display_value(cd);
     self.valueLabels[4].text = !gProj ? @"未找到" : dmg == -1 ? @"原版" : dmg == 9999 ? @"秒杀" : [NSString stringWithFormat:@"%d 倍", dmg];
+
+    for (UILabel *badge in self.valueLabels) {
+        CGRect frame = badge.frame;
+        CGFloat textWidth = [badge sizeThatFits:CGSizeMake(CGFLOAT_MAX, frame.size.height)].width;
+        CGFloat width = MAX(42.0, textWidth + 18.0);
+        badge.frame = CGRectMake(CGRectGetMaxX(frame) - width, frame.origin.y, width, frame.size.height);
+    }
 }
 
 - (void)onPanelPan:(UIPanGestureRecognizer *)pan {
-    if (!gPanel) return;
-    CGPoint now = screen_point(pan, gPanel);
-    if (pan.state == UIGestureRecognizerStateBegan) gPanLast = now;
-    if (pan.state == UIGestureRecognizerStateChanged) {
-        gPanel.center = CGPointMake(gPanel.center.x + now.x - gPanLast.x,
-                                    gPanel.center.y + now.y - gPanLast.y);
-        gPanLast = now;
+    if (!gPanel || !self.panelPresented) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        begin_window_drag(gPanel);
+        self.panelPanLast = screen_point(pan, gPanel);
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint now = screen_point(pan, gPanel);
+        gPanel.center = CGPointMake(gPanel.center.x + now.x - self.panelPanLast.x,
+                                    gPanel.center.y + now.y - self.panelPanLast.y);
+        self.panelPanLast = now;
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        settle_window_drag(gPanel, pan, nil);
     }
-    if (pan.state == UIGestureRecognizerStateEnded ||
-        pan.state == UIGestureRecognizerStateCancelled) {
-        CGPoint target = constrained_center_for_window(gPanel, gPanel.center,
-                                                        screen_bounds_for_window(gPanel), NO);
-        [UIView animateWithDuration:0.20 animations:^{
-            gPanel.center = target;
+}
+
+- (void)setPanelVisible:(BOOL)visible {
+    if (!gPanel || self.panelPresented == visible) return;
+    self.panelPresented = visible;
+    UIView *container = self.cardContainer;
+    if (visible) {
+        if (gPanel.hidden) {
+            [self resizePanelIfNeeded];
+            gPanel.center = constrained_center_for_window(gPanel, gPanel.center, screen_safe_rect_for_window(gPanel));
+            CGPoint origin = gBallWin ? displayed_center_for_window(gBallWin) : gPanel.center;
+            CGAffineTransform translation = CGAffineTransformMakeTranslation(origin.x - gPanel.center.x,
+                                                                             origin.y - gPanel.center.y);
+            container.alpha = 0.0;
+            container.transform = CGAffineTransformScale(translation, 0.85, 0.85);
+            gPanel.hidden = NO;
+            [self.view layoutIfNeeded];
+        }
+        [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                            options:interactive_animation_options() animations:^{
+            container.transform = CGAffineTransformIdentity;
+            container.alpha = 1.0;
+        } completion:nil];
+    } else {
+        [UIView animateWithDuration:0.22 delay:0
+                            options:interactive_animation_options() | UIViewAnimationOptionCurveEaseIn
+                         animations:^{
+            container.transform = CGAffineTransformMakeScale(0.9, 0.9);
+            container.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            if (!finished || self.panelPresented) return;
+            gPanel.hidden = YES;
+            container.transform = CGAffineTransformIdentity;
+            container.alpha = 1.0;
         }];
     }
 }
 
 - (void)closeTapped {
-    if (gPanel) gPanel.hidden = YES;
+    selection_feedback();
+    [self setPanelVisible:NO];
+}
+
+- (void)primaryPressed:(UIButton *)button {
+    [UIView animateWithDuration:0.10 delay:0 options:interactive_animation_options() animations:^{
+        button.transform = CGAffineTransformMakeScale(0.97, 0.97);
+    } completion:nil];
+}
+
+- (void)primaryReleased:(UIButton *)button {
+    [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.64 initialSpringVelocity:0.5
+                        options:interactive_animation_options() animations:^{
+        button.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 
 - (void)segmentChanged:(UISegmentedControl *)control {
+    selection_feedback();
     if (!gEnabled) {
         gEnabled = YES;
         self.masterSwitch.on = YES;
@@ -722,38 +969,39 @@ static NSInteger hp_segment_index(int value) {
 }
 
 - (void)atkOriginalTapped {
+    selection_feedback();
     gAtk = -1;
     apply_table();
     [self refreshControls];
 }
 
 - (void)cdOriginalTapped {
+    selection_feedback();
     gCd = -1;
     apply_table();
     [self refreshControls];
 }
 
 - (void)masterChanged:(UISwitch *)sender {
+    selection_feedback();
     gEnabled = sender.isOn;
     apply_table();
     [self refreshControls];
 }
 
 - (void)applyTapped {
+    selection_feedback();
     gEnabled = YES;
     self.masterSwitch.on = YES;
     int n = apply_table();
     [self refreshControls];
 
-    UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc]
-        initWithStyle:UIImpactFeedbackStyleLight];
-    [h impactOccurred];
-
-    if (gPanel) gPanel.hidden = YES;
+    [self setPanelVisible:NO];
     plog(@"手动应用 %d 项", n);
 }
 
 - (void)resetTapped {
+    selection_feedback();
     gSun = -1;
     gHP = -1;
     gAtk = -1;
@@ -768,9 +1016,12 @@ static NSInteger hp_segment_index(int value) {
 
 // ═══════════ 悬浮球 ═══════════
 @interface PVZToggle : NSObject
+@property (nonatomic, strong) UIButton *ball;
+@property (nonatomic, strong) UIVisualEffectView *ballGlass;
+@property (nonatomic, strong) CAGradientLayer *ballWash;
+@property (nonatomic) BOOL draggingBall;
 + (instancetype)shared;
-- (void)onBallTap;
-- (void)onPan:(UIPanGestureRecognizer *)g;
+- (void)attachBall:(UIButton *)ball glass:(UIVisualEffectView *)glass wash:(CAGradientLayer *)wash;
 @end
 
 static PVZToggle *gT = nil;
@@ -782,42 +1033,79 @@ static PVZToggle *gT = nil;
     return gT;
 }
 
-- (void)onBallTap {
-    if (!gPanel) return;
-    BOOL willShow = gPanel.hidden;
-    gPanel.hidden = !willShow;
-    if (willShow) {
-        [UIView animateWithDuration:0.22
-                              delay:0
-                            options:UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-            gPanel.alpha = 1.0;
-            gPanel.transform = CGAffineTransformIdentity;
-        } completion:nil];
-    }
+- (void)ballTransparencyChanged:(NSNotification *)notification {
+    update_glass_material(self.ballGlass, self.ballWash, [pvzGreen() colorWithAlphaComponent:0.55]);
 }
 
-- (void)onPan:(UIPanGestureRecognizer *)g {
+- (void)cancelBallIdle {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(dimBall) object:nil];
+}
+
+- (void)scheduleBallIdle {
+    [self cancelBallIdle];
+    if (self.draggingBall) return;
+    [self performSelector:@selector(dimBall) withObject:nil afterDelay:3.0 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)wakeBall {
+    [self cancelBallIdle];
+    [UIView animateWithDuration:0.12 delay:0 options:interactive_animation_options() animations:^{
+        self.ball.alpha = 1.0;
+    } completion:nil];
+}
+
+- (void)dimBall {
+    [UIView animateWithDuration:0.25 delay:0 options:interactive_animation_options() animations:^{
+        self.ball.alpha = 0.6;
+    } completion:nil];
+}
+
+- (void)attachBall:(UIButton *)ball glass:(UIVisualEffectView *)glass wash:(CAGradientLayer *)wash {
+    self.ball = ball;
+    self.ballGlass = glass;
+    self.ballWash = wash;
+    [self ballTransparencyChanged:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(ballTransparencyChanged:)
+                                                 name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+
+    [ball addTarget:self action:@selector(wakeBall) forControlEvents:UIControlEventTouchDown];
+    [ball addTarget:self action:@selector(scheduleBallIdle)
+   forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [ball addTarget:self action:@selector(onBallTap) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [ball addGestureRecognizer:pan];
+    [self scheduleBallIdle];
+}
+
+- (void)onBallTap {
+    [self wakeBall];
+    [self scheduleBallIdle];
+    if (!gPanel) return;
+    selection_feedback();
+    [gVC setPanelVisible:!gVC.panelPresented];
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)pan {
     if (!gBallWin) return;
-    CGPoint now = screen_point(g, gBallWin);
-    if (g.state == UIGestureRecognizerStateBegan) gPanLast = now;
-    if (g.state == UIGestureRecognizerStateChanged) {
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.draggingBall = YES;
+        [self wakeBall];
+        begin_window_drag(gBallWin);
+        gPanLast = screen_point(pan, gBallWin);
+        [UIView animateWithDuration:0.15 delay:0 options:interactive_animation_options() animations:^{
+            self.ball.transform = CGAffineTransformMakeScale(1.08, 1.08);
+        } completion:nil];
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint now = screen_point(pan, gBallWin);
         CGPoint center = CGPointMake(gBallWin.center.x + now.x - gPanLast.x,
                                      gBallWin.center.y + now.y - gPanLast.y);
         gBallWin.center = constrained_center_for_window(gBallWin, center,
-                                                        screen_safe_rect_for_window(gBallWin), NO);
+                                                        screen_safe_rect_for_window(gBallWin));
         gPanLast = now;
-    }
-    if (g.state == UIGestureRecognizerStateEnded ||
-        g.state == UIGestureRecognizerStateCancelled) {
-        CGPoint target = constrained_center_for_window(gBallWin, gBallWin.center,
-                                                        screen_safe_rect_for_window(gBallWin), NO);
-        [UIView animateWithDuration:0.22
-                              delay:0
-                            options:UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-            gBallWin.center = target;
-        } completion:nil];
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        self.draggingBall = NO;
+        settle_window_drag(gBallWin, pan, self.ball);
+        [self scheduleBallIdle];
     }
 }
 @end
@@ -872,57 +1160,67 @@ static void install_ui(void) {
     gVC = [PVZPanelVC new];
 
     // ── 悬浮球窗口: 尺寸只包住球, 不覆盖全屏 ──
-    const CGFloat BS = 48;
+    const CGFloat ballSize = 48;
+    const CGFloat ballRadius = ballSize * 0.5;
     gBallWin = [[PassthroughWindow alloc] initWithWindowScene:scene];
     gBallWin.windowLevel = 3001;
     gBallWin.backgroundColor = [UIColor clearColor];
+    gBallWin.opaque = NO;
+    gBallWin.clipsToBounds = NO;
     gBallWin.rootViewController = [UIViewController new];
-    gBallWin.rootViewController.view.backgroundColor = [UIColor clearColor];
+    UIView *ballRoot = gBallWin.rootViewController.view;
+    ballRoot.backgroundColor = [UIColor clearColor];
+    ballRoot.clipsToBounds = NO;
     CGRect safe = screen_safe_rect_for_window(gBallWin);
     gBallWin.frame = CGRectMake(CGRectGetMinX(safe) + 12,
-                                CGRectGetMinY(safe) + 120, BS, BS);
+                                CGRectGetMinY(safe) + 120, ballSize, ballSize);
+    gBallWin.center = constrained_center_for_window(gBallWin, gBallWin.center, safe);
 
     UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
-    ball.frame = CGRectMake(0, 0, BS, BS);
-    ball.backgroundColor = pvzGreen();
-    ball.layer.cornerRadius = BS / 2;
-    ball.layer.cornerCurve = kCACornerCurveContinuous;
+    ball.frame = CGRectMake(0, 0, ballSize, ballSize);
+    ball.layer.allowsGroupOpacity = NO;
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
     ball.layer.shadowOpacity = 0.35;
     ball.layer.shadowRadius = 9;
     ball.layer.shadowOffset = CGSizeMake(0, 3);
     UIImageSymbolConfiguration *leafConfig =
         [UIImageSymbolConfiguration configurationWithPointSize:21 weight:UIImageSymbolWeightSemibold];
-    [ball setImage:[UIImage systemImageNamed:@"leaf.fill" withConfiguration:leafConfig]
-           forState:UIControlStateNormal];
+    UIImage *leaf = [UIImage systemImageNamed:@"leaf.fill" withConfiguration:leafConfig];
+    [ball setImage:[leaf imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
     ball.tintColor = [UIColor whiteColor];
-    [ball addTarget:[PVZToggle shared]
-             action:@selector(onBallTap)
-   forControlEvents:UIControlEventTouchUpInside];
+    ball.accessibilityLabel = @"植物属性面板";
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
-        initWithTarget:[PVZToggle shared] action:@selector(onPan:)];
-    [ball addGestureRecognizer:pan];
+    UIVisualEffectView *glass = make_glass_view(ball.bounds, ballRadius);
+    glass.userInteractionEnabled = NO;
+    [ball insertSubview:glass atIndex:0];
+    CAGradientLayer *wash = make_glass_wash();
+    [glass.contentView.layer addSublayer:wash];
+    CAGradientLayer *rim = make_glass_rim();
+    [ball.layer addSublayer:rim];
 
-    [gBallWin.rootViewController.view addSubview:ball];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layout_glass_layers(wash, rim, ball.bounds, ballRadius);
+    ball.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:ball.bounds cornerRadius:ballRadius].CGPath;
+    [CATransaction commit];
+    [ballRoot addSubview:ball];
+    [[PVZToggle shared] attachBall:ball glass:glass wash:wash];
 
     // ── 面板窗口: 卡片尺寸并居中屏幕 ──
     gPanel = [[PassthroughWindow alloc] initWithWindowScene:scene];
     gPanel.windowLevel = 3002;
     gPanel.backgroundColor = [UIColor clearColor];
+    gPanel.opaque = NO;
     gPanel.rootViewController = gVC;
     [gVC loadViewIfNeeded];
     const CGFloat panelWidth = gVC.preferredContentSize.width;
     const CGFloat panelHeight = gVC.preferredContentSize.height;
-    CGRect bounds = screen_bounds_for_window(gPanel);
-    gPanel.frame = CGRectMake(CGRectGetMidX(bounds) - panelWidth / 2,
-                              CGRectGetMidY(bounds) - panelHeight / 2,
+    CGRect panelSafe = screen_safe_rect_for_window(gPanel);
+    gPanel.frame = CGRectMake(CGRectGetMidX(panelSafe) - panelWidth / 2,
+                              CGRectGetMidY(panelSafe) - panelHeight / 2,
                               panelWidth, panelHeight);
     gPanel.hidden = YES;
-
-    [gBallWin setHidden:NO];
-    [gPanel setHidden:NO];
-    gPanel.hidden = YES;
+    gBallWin.hidden = NO;
 
     plog(@"UI 已安装 ballWin=%.0fx%.0f panel=%.0fx%.0f", gBallWin.frame.size.width,
          gBallWin.frame.size.height, gPanel.frame.size.width, gPanel.frame.size.height);
