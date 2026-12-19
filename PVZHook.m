@@ -51,6 +51,31 @@ static uint32_t value_from_backup(int rowIndex, size_t offset) {
     return read_u32(gOriginalTable + (size_t)rowIndex * STRIDE, offset);
 }
 
+// 冷却档是枚举/索引, 只能用游戏自己表里出现过的值 (写 1 会跳到野指针崩溃)
+static uint32_t gCdTiers[64];
+static int gCdTierCount = 0;
+
+static void compute_cd_tiers(const uint8_t *table) {
+    gCdTierCount = 0;
+    for (int i = 0; i < 53; i++) {
+        const uint8_t *row = table + (size_t)i * 0x30;
+        if (*(const uint32_t *)row >= 53u) continue;
+        uint32_t v = *(const uint32_t *)(row + 0x10);
+        BOOL seen = NO;
+        for (int k = 0; k < gCdTierCount; k++) if (gCdTiers[k] == v) { seen = YES; break; }
+        if (!seen && gCdTierCount < 64) gCdTiers[gCdTierCount++] = v;
+    }
+    // 升序
+    for (int a = 0; a < gCdTierCount; a++)
+        for (int b = a + 1; b < gCdTierCount; b++)
+            if (gCdTiers[b] < gCdTiers[a]) { uint32_t t = gCdTiers[a]; gCdTiers[a] = gCdTiers[b]; gCdTiers[b] = t; }
+}
+
+static int cd_tier_index(uint32_t v) {
+    for (int k = 0; k < gCdTierCount; k++) if (gCdTiers[k] == v) return k;
+    return 0;
+}
+
 static uint32_t requested_value(int requested, uint32_t original) {
     return requested == -1 ? original : (uint32_t)requested;
 }
@@ -90,6 +115,10 @@ static int apply_table(void) {
     if (!gHasOriginalTable) {
         memcpy(gOriginalTable, t, sizeof(gOriginalTable));
         gHasOriginalTable = YES;
+        compute_cd_tiers(gOriginalTable);
+        NSMutableString *tiers = [NSMutableString string];
+        for (int k = 0; k < gCdTierCount; k++) [tiers appendFormat:@"%u ", gCdTiers[k]];
+        plog(@"冷却档可选值: %@", tiers);
         plog(@"已备份植物表原始数据 %d 行，每行 0x%02x 字节", COUNT, STRIDE);
     }
 
@@ -399,7 +428,7 @@ static NSInteger hp_segment_index(int value) {
 
     self.valueLabels = [NSMutableArray arrayWithCapacity:4];
     NSArray *names = @[@"阳光价格", @"植物生命", @"攻击间隔", @"冷却档位"];
-    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"数值越小出手越快", @"数值越小恢复越快"];
+    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"数值越小出手越快", @"只在游戏自带的档位间切换"];
     const CGFloat rowStart = 132;
     const CGFloat rowHeight = 88;
 
@@ -450,8 +479,8 @@ static NSInteger hp_segment_index(int value) {
     [scroll addSubview:self.atkControl];
 
     self.cdControl = [[UIStepper alloc] initWithFrame:CGRectMake(PAD, rowStart + rowHeight * 3 + 38, 96, 44)];
-    self.cdControl.minimumValue = 1;
-    self.cdControl.maximumValue = 1000000;
+    self.cdControl.minimumValue = 0;   // 作为档位下标
+    self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
     self.cdControl.stepValue = 1;
     self.cdControl.tintColor = accent;
     [self.cdControl addTarget:self action:@selector(stepperChanged:)
@@ -520,7 +549,8 @@ static NSInteger hp_segment_index(int value) {
     self.sunControl.selectedSegmentIndex = sun_segment_index(sun);
     self.hpControl.selectedSegmentIndex = hp_segment_index(hp);
     self.atkControl.value = MIN(MAX((double)(atk == -1 ? MAX(first_original_value(0x24), 1) : atk), 1.0), self.atkControl.maximumValue);
-    self.cdControl.value = MIN(MAX((double)(cd == -1 ? MAX(first_original_value(0x10), 1) : cd), 1.0), self.cdControl.maximumValue);
+    self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
+    self.cdControl.value = cd_tier_index(cd == -1 ? first_original_value(0x10) : (uint32_t)cd);
     [self refreshOriginalButton:self.atkOriginalButton selected:atk == -1];
     [self refreshOriginalButton:self.cdOriginalButton selected:cd == -1];
 
@@ -591,7 +621,9 @@ static NSInteger hp_segment_index(int value) {
     if (stepper == self.atkControl) {
         gAtk = value;
     } else if (stepper == self.cdControl) {
-        gCd = value;
+        if (gCdTierCount == 0) return;
+        int idx = MIN(MAX((int)stepper.value, 0), gCdTierCount - 1);
+        gCd = (int)gCdTiers[idx];
     }
     apply_table();
     [self refreshControls];
