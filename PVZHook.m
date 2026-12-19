@@ -32,7 +32,7 @@ enum { ORIGINAL_TABLE_BYTES = 53 * 0x30 };
 static int gSun = -1;   // -1 = 原版
 static int gHP = -1;
 static int gAtk = -1;
-static int gCd = -1;
+static int gCd = -1;   // 停用: 改档位会让卡片卡死
 static BOOL gEnabled = YES;
 
 static uint8_t gOriginalTable[ORIGINAL_TABLE_BYTES];
@@ -508,7 +508,7 @@ static NSInteger hp_segment_index(int value) {
 
     self.valueLabels = [NSMutableArray arrayWithCapacity:4];
     NSArray *names = @[@"阳光价格", @"植物生命", @"攻击速度", @"冷却档位", @"子弹伤害"];
-    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效", @"只在游戏自带的档位间切换", @"豌豆、西瓜等所有子弹"];
+    NSArray *hints = @[@"种植所需阳光", @"植物承受伤害的上限", @"新种下的植物生效", @"暂不可用，正在定位真实冷却表", @"豌豆、西瓜等所有子弹"];
     const CGFloat rowStart = 132;
     const CGFloat rowHeight = 88;
 
@@ -635,6 +635,7 @@ static NSInteger hp_segment_index(int value) {
     self.dmgControl.enabled = (gProj != NULL);
     self.cdControl.maximumValue = MAX(gCdTierCount - 1, 0);
     self.cdControl.value = cd_tier_index(cd == -1 ? first_original_value(0x10) : (uint32_t)cd);
+    self.cdControl.enabled = NO;   // 档位只是下标, 真实冷却时间在别处, 暂时停用
     [self refreshOriginalButton:self.cdOriginalButton selected:cd == -1];
 
     self.valueLabels[0].text = sun_display_value(sun);
